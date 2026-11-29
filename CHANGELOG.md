@@ -7,9 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.5.3] - 2026-11-29
+
+Merge upstream through `fef03fa5`, covering conversation completion (#905) and
+Google Live MCP schema compatibility (#907), while retaining the maintained
+fork's security, deployment, dual-stack and transfer-ownership boundaries.
+Thanks to `hkjarral` for both upstream changes.
+
 ### Fixed
 
 - Google Live sends raw MCP tool schemas through `parametersJsonSchema`, preserving `$schema`, nested `additionalProperties`, and the original execution schema while allowing session setup to succeed (#906).
+
+- Preserve the fork's status-bearing deferred-transfer contract while using
+  upstream's atomic session ownership, so voicemail and attended transfers can
+  reject duplicate or conflicting handoffs without an exception or unpacking
+  failure.
 
 ### Added
 
