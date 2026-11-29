@@ -582,7 +582,7 @@ async def test_existing_native_caller_types_keep_their_dispatch(name):
     engine = ingress_engine(event)
     await engine._handle_stasis_start(event)
     engine._handle_caller_stasis_start_hybrid.assert_awaited_once_with(
-        "native-caller", event["channel"]
+        "native-caller", {**event["channel"], "_stasis_entry_id": event.get("timestamp")}
     )
     engine.ari_client.send_command.assert_not_awaited()
 
@@ -848,7 +848,10 @@ async def test_native_pjsip_main_and_ext7_routes_keep_dispatch_without_ownership
     event = local_event(channel_id="native-pjsip-fixture", name="PJSIP/1-fixture", agent=agent)
     engine = controlled_engine([], event)
     await engine._handle_stasis_start(event)
-    engine._handle_caller_stasis_start_hybrid.assert_awaited_once_with(event["channel"]["id"], event["channel"])
+    engine._handle_caller_stasis_start_hybrid.assert_awaited_once_with(
+        event["channel"]["id"],
+        {**event["channel"], "_stasis_entry_id": event.get("timestamp")},
+    )
     assert not engine.ari_client.http_session.requests
 
 

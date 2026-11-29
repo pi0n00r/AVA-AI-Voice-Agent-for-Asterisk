@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Google Live sends raw MCP tool schemas through `parametersJsonSchema`, preserving `$schema`, nested `additionalProperties`, and the original execution schema while allowing session setup to succeed (#906).
+
+### Added
+
+- Conversation completion destinations for `hangup_call.next_step`, global/Agent Admin controls, opt-in survey guidance, and custom dialplan destinations for mid-call blind transfers (#904). Existing calls retain farewell-and-hangup defaults; uncertain redirects preserve caller ownership.
+
 ## [7.7.5.2] - 2026-11-25
 
 Merge upstream's published v7.7.5 baseline through `05cf7d62`, covering nine
