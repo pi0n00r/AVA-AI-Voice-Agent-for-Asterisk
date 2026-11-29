@@ -20,8 +20,8 @@ Thanks to `hkjarral` for both upstream changes.
 
 - Preserve the fork's status-bearing deferred-transfer contract while using
   upstream's atomic session ownership, so voicemail and attended transfers can
-  reject duplicate or conflicting handoffs without an exception or unpacking
-  failure.
+  reject duplicate or conflicting handoffs without an exception, unpacking
+  failure, or false success when admission is no longer owned.
 
 ### Added
 
