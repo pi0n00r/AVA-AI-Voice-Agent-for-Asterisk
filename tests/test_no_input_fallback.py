@@ -136,7 +136,7 @@ async def test_pending_model_handoff_suppresses_inactivity_transfer():
     engine, session = await setup_call()
     action = {"id": "model-1", "kind": "transfer", "transfer_type": "queue",
               "target": "601", "dialplan_context": "ext-queues"}
-    assert (await engine.session_store.arm_deferred_transfer(session, action))[0] == "armed"
+    assert await engine.session_store.store_deferred_transfer(session, action)
     assert await engine._no_input_should_pause(session.call_id)
     await engine._hangup_for_no_input(session.call_id)
     engine.ari_client.continue_in_dialplan.assert_not_awaited()
@@ -152,12 +152,12 @@ async def test_model_handoff_cannot_arm_after_timeout_action_starts():
     attempted = []
 
     async def arm_model(*args, **kwargs):
-        attempted.append((await engine.session_store.arm_deferred_transfer(session, action))[0])
+        attempted.append(await engine.session_store.store_deferred_transfer(session, action))
         return True
 
     engine.ari_client.dialplan_target_exists.side_effect = arm_model
     await engine._hangup_for_no_input(session.call_id)
-    assert attempted == ["owned"]
+    assert attempted == [False]
     engine.ari_client.continue_in_dialplan.assert_awaited_once()
     engine._terminate_call_after_audio.assert_not_awaited()
 
@@ -177,11 +177,18 @@ async def test_fallback_claim_blocks_later_model_and_predial_handoffs():
     await asyncio.wait_for(started.wait(), timeout=1)
     action = {"id": "model-3", "kind": "transfer", "transfer_type": "queue",
               "target": "601", "dialplan_context": "ext-queues"}
-    assert (await engine.session_store.arm_deferred_transfer(session, action))[0] == "owned"
-    assert not await engine.session_store.claim_model_transfer(
-        session, {"transfer_active": True, "transfer_state": "model", "transfer_target": "601"})
-    assert not await engine.session_store.claim_predial_transfer(
-        session, {"type": "predial_transfer", "deferred_action_id": "model-3"})
+    assert not await engine.session_store.store_deferred_transfer(session, action)
+    assert not await engine.session_store.claim_dialplan_handoff(
+        session,
+        {"transfer_active": True, "transfer_state": "model", "transfer_target": "601"},
+        "model-3",
+    )
+    assert not await engine.session_store.update_deferred_predial(
+        session,
+        "model-3",
+        {"type": "predial_transfer", "deferred_action_id": "model-3"},
+        begin=True,
+    )
     release.set()
     await fallback
     assert session.no_input_state["action_result"] == "handed_off"
@@ -243,7 +250,7 @@ async def test_reconciliation_observes_target_without_reissuing_transfer():
     await engine._reconcile_no_input_handoff(session)
     assert session.no_input_state["action_result"] == "confirmed_by_lookup"
     assert session.transfer_destination == "reception"
-    engine._cleanup_call.assert_awaited_once_with(session.call_id)
+    engine._cleanup_call.assert_awaited_once_with(session.call_id, expected_session=session)
     engine.ari_client.continue_in_dialplan.assert_awaited_once()
     engine._terminate_call_after_audio.assert_not_awaited()
 
