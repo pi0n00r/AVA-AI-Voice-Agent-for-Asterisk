@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.5.4] - 2026-11-30
+
+Merge upstream through `41fcf3be`, recording the accepted deferred-transfer
+compatibility work and adding Grok buffered blind-transfer handoff protection.
+Retain the maintained fork's security, deployment, dual-stack, transfer-ownership,
+and recovery boundaries. Thanks to `hkjarral` for upstream review and integration.
+
+### Fixed
+
+- Grok caller speech preserves a completed response's buffered blind-transfer handoff until playback drains; cancellation and transfer failure still release the pending action and restore normal interruption (#909).
+- Deferred blind transfers fail closed when initial or final admission is rejected, including ownership changes during predial preparation (#908).
+
 ## [7.7.5.3] - 2026-11-29
 
 Merge upstream through `fef03fa5`, covering conversation completion (#905) and
@@ -16,14 +28,12 @@ Thanks to `hkjarral` for both upstream changes.
 
 ### Fixed
 
-- Grok caller speech preserves a completed response's buffered blind-transfer handoff until playback drains; cancellation and transfer failure still release the pending action and restore normal interruption (#909).
-- Deferred blind transfers fail closed when initial or final admission is rejected, including ownership changes during predial preparation (#908).
-- Google Live sends raw MCP tool schemas through `parametersJsonSchema`, preserving `$schema`, nested `additionalProperties`, and the original execution schema while allowing session setup to succeed (#906).
-
 - Preserve the fork's status-bearing deferred-transfer contract while using
   upstream's atomic session ownership, so voicemail and attended transfers can
   reject duplicate or conflicting handoffs without an exception, unpacking
   failure, or false success when admission is no longer owned.
+
+- Google Live sends raw MCP tool schemas through `parametersJsonSchema`, preserving `$schema`, nested `additionalProperties`, and the original execution schema while allowing session setup to succeed (#906).
 
 ### Added
 
