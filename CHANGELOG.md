@@ -14,6 +14,11 @@ compatibility work and adding Grok buffered blind-transfer handoff protection.
 Retain the maintained fork's security, deployment, dual-stack, transfer-ownership,
 and recovery boundaries. Thanks to `hkjarral` for upstream review and integration.
 
+### Changed
+
+- Build the admin frontend with Node 24 and require Node 24 for local frontend
+  development. Release automation now uses immutable Node 24 action releases.
+
 ### Fixed
 
 - Grok caller speech preserves a completed response's buffered blind-transfer handoff until playback drains; cancellation and transfer failure still release the pending action and restore normal interruption (#909).

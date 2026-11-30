@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "type": "module",
     "engines": {
-        "node": ">=22.12.0 <23"
+        "node": ">=24.0.0 <25"
     },
     "scripts": {
         "dev": "vite",
@@ -62,7 +62,7 @@
         "vitest": "^4.1.11"
     },
     "overrides": {
-        "dompurify": "3.4.16",
+        "dompurify": "3.5.0",
         "postcss-selector-parser": "7.1.6",
         "brace-expansion@^1.0.0": "1.1.21",
         "brace-expansion@^2.0.0": "2.1.7"
