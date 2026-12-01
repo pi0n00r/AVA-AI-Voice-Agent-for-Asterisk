@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: Existing release tag to add to immutable SHA images (for example, v7.7.5.2)
+        description: Existing release tag to add to immutable SHA images (for example, v7.7.5.5)
         required: false
         type: string
       source_sha:
@@ -192,6 +192,54 @@ jobs:
             docker buildx imagetools create "${tags[@]}" "$source"
             docker buildx imagetools inspect "$versioned"
           done
+
+  publish-cli-release-assets:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release source and tag
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release_version: $RELEASE_VERSION" >&2
+            exit 1
+          fi
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "source_sha must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-list -n 1 "$RELEASE_VERSION")" = "$SOURCE_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: cli/go.sum
+      - name: Build and verify versioned CLI assets
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          make cli-build-all cli-checksums VERSION="$RELEASE_VERSION"
+          test "$(bin/agent-linux-amd64 version | awk '/^Version:/ {print $2}')" = "$RELEASE_VERSION"
+          (cd bin && sha256sum --check SHA256SUMS)
+      - name: Attach CLI assets to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_VERSION" >/dev/null
+          gh release upload "$RELEASE_VERSION" bin/agent-* bin/SHA256SUMS --clobber
 
   smoke-starter:
     if: github.event_name == 'push'
