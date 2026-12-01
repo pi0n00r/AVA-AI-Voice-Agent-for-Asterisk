@@ -127,6 +127,18 @@ jobs:
           - name: ava-local-ai-gpu
             file: local_ai_server/Dockerfile.gpu
             context: local_ai_server
+            build_args: |
+              INCLUDE_VOSK=false
+              INCLUDE_SHERPA=false
+              INCLUDE_FASTER_WHISPER=true
+              INCLUDE_WHISPER_CPP=false
+              INCLUDE_TONE=false
+              INCLUDE_PIPER=false
+              INCLUDE_KOKORO=false
+              INCLUDE_MELOTTS=false
+              INCLUDE_SILERO=false
+              INCLUDE_LLAMA=false
+              INCLUDE_KROKO_EMBEDDED=false
           - name: ava-starter-asterisk
             file: deploy/docker/asterisk/Dockerfile
             context: .
@@ -161,6 +173,7 @@ jobs:
           platforms: linux/amd64
           provenance: mode=max
           sbom: true
+          build-args: ${{ matrix.build_args }}
 
   publish-local-ai-gpu:
     if: github.event_name == 'workflow_dispatch' && inputs.gpu_only
@@ -202,6 +215,18 @@ jobs:
           platforms: linux/amd64
           provenance: mode=max
           sbom: true
+          build-args: |
+            INCLUDE_VOSK=false
+            INCLUDE_SHERPA=false
+            INCLUDE_FASTER_WHISPER=true
+            INCLUDE_WHISPER_CPP=false
+            INCLUDE_TONE=false
+            INCLUDE_PIPER=false
+            INCLUDE_KOKORO=false
+            INCLUDE_MELOTTS=false
+            INCLUDE_SILERO=false
+            INCLUDE_LLAMA=false
+            INCLUDE_KROKO_EMBEDDED=false
 
   retag-release:
     if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
