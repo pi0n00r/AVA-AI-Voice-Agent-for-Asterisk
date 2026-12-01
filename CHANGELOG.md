@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.5.5] - 2026-12-01
+
+Merge upstream through `838606b9`, retaining the maintained fork's security,
+deployment, dual-stack, transfer-ownership, and recovery boundaries.
+
+### Fixed
+
+- Configuration exports fail without a ZIP when an existing Agents snapshot cannot be verified, and report absent/included Agents consistently in a manifest, download status and UI instead of silently omitting the database (#922).
+- Document owner-only Agents backup access and use verified private SQLite snapshots in host backup examples, with WAL-aware backup/restore regression coverage (#915).
+- The Barge-in page clears its partial-reload restart fallback after a successful status refresh confirms that no restart is needed, preventing a later status outage from offering an obsolete restart action.
+- Google Live sessions with engine-managed input gating and a configured greeting now send silence in place of caller audio from call start until the first playback, normally the greeting, begins, for at most the new `barge_in.pre_greeting_input_suppress_ms` (default 8000, range 0 to 10000, 0 disables, Admin **Advanced → Barge-in**). Caller audio in that interval could let Google's server VAD cancel and discard the in-progress greeting generation, leaving the caller in silence. Caller audio resumes when the window elapses even if no greeting plays. Wizard provider saves preserve this global setting and its absent-key default; its control remains on the Barge-in page. Gemini 3.8 native full-duplex, sessions without a greeting, and other providers are unchanged (#914).
+- Agents store permission updates use no-follow file descriptors to check and chmod the same regular inode, preventing a replacement sidecar symlink from redirecting the mode change to another file (#913).
+- The Admin UI pins each Agents store open to its resolved database target, keeping SQLite and permission updates on the same file if the configured database symlink is retargeted during the open (#913).
+- The Admin UI now sets `0600` on `agents.db-wal` and `agents.db-shm`, when they exist, each time it opens the Agents store, and removes every bit except owner read and write from an existing `agents.db` before SQLite opens it. This applies where chmod is permitted. A refused chmod leaves modes unchanged and the store still opens (#913).
+- `PATCH /api/agents/{slug}` returns `422` with the field in `loc` when `display_name` or `prompt` is sent as `null`, instead of failing with `500` on the `NOT NULL` column. Omit the field to leave it unchanged (#912).
+- `PATCH /api/agents/{slug}` rejects a request body that carries a field the Agent schema does not define. The API answers HTTP 422, names each unknown field, and saves nothing. Previously it applied the declared fields, silently dropped the rest, and returned 200, so a body such as `{"greeting": "x", "system_prompt": "y"}` saved `greeting` and ignored `system_prompt`. The Admin UI sends only declared fields, so it is unaffected. Clients that echo a whole Agent record into a PATCH must drop every column that `GET` returns and `PATCH` does not declare: `id`, `slug`, `created_at`, `updated_at`, `is_default`, `is_operator_managed`, and `source_file`. Request-body validation errors on this route keep `loc` and `type`, omit `input` and `ctx`, and replace `msg` with "Invalid field value" except for `extra_forbidden`, `missing`, and basic type errors such as `string_type`. Errors that the handler raises itself keep their string `detail` (#911).
+
 ## [7.7.5.4] - 2026-11-30
 
 Merge upstream through `41fcf3be`, recording the accepted deferred-transfer
@@ -20,16 +37,6 @@ and recovery boundaries. Thanks to `hkjarral` for upstream review and integratio
   development. Release automation now uses immutable Node 24 action releases.
 
 ### Fixed
-
-- Configuration exports fail without a ZIP when an existing Agents snapshot cannot be verified, and report absent/included Agents consistently in a manifest, download status and UI instead of silently omitting the database (#922).
-- Document owner-only Agents backup access and use verified private SQLite snapshots in host backup examples, with WAL-aware backup/restore regression coverage (#915).
-- The Barge-in page clears its partial-reload restart fallback after a successful status refresh confirms that no restart is needed, preventing a later status outage from offering an obsolete restart action.
-- Google Live sessions with engine-managed input gating and a configured greeting now send silence in place of caller audio from call start until the first playback, normally the greeting, begins, for at most the new `barge_in.pre_greeting_input_suppress_ms` (default 8000, range 0 to 10000, 0 disables, Admin **Advanced → Barge-in**). Caller audio in that interval could let Google's server VAD cancel and discard the in-progress greeting generation, leaving the caller in silence. Caller audio resumes when the window elapses even if no greeting plays. Wizard provider saves preserve this global setting and its absent-key default; its control remains on the Barge-in page. Gemini 3.8 native full-duplex, sessions without a greeting, and other providers are unchanged (#914).
-- Agents store permission updates use no-follow file descriptors to check and chmod the same regular inode, preventing a replacement sidecar symlink from redirecting the mode change to another file (#913).
-- The Admin UI pins each Agents store open to its resolved database target, keeping SQLite and permission updates on the same file if the configured database symlink is retargeted during the open (#913).
-- The Admin UI now sets `0600` on `agents.db-wal` and `agents.db-shm`, when they exist, each time it opens the Agents store, and removes every bit except owner read and write from an existing `agents.db` before SQLite opens it. This applies where chmod is permitted. A refused chmod leaves modes unchanged and the store still opens (#913).
-- `PATCH /api/agents/{slug}` returns `422` with the field in `loc` when `display_name` or `prompt` is sent as `null`, instead of failing with `500` on the `NOT NULL` column. Omit the field to leave it unchanged (#912).
-- `PATCH /api/agents/{slug}` rejects a request body that carries a field the Agent schema does not define. The API answers HTTP 422, names each unknown field, and saves nothing. Previously it applied the declared fields, silently dropped the rest, and returned 200, so a body such as `{"greeting": "x", "system_prompt": "y"}` saved `greeting` and ignored `system_prompt`. The Admin UI sends only declared fields, so it is unaffected. Clients that echo a whole Agent record into a PATCH must drop every column that `GET` returns and `PATCH` does not declare: `id`, `slug`, `created_at`, `updated_at`, `is_default`, `is_operator_managed`, and `source_file`. Request-body validation errors on this route keep `loc` and `type`, omit `input` and `ctx`, and replace `msg` with "Invalid field value" except for `extra_forbidden`, `missing`, and basic type errors such as `string_type`. Errors that the handler raises itself keep their string `detail` (#911).
 - Grok caller speech preserves a completed response's buffered blind-transfer handoff until playback drains; cancellation and transfer failure still release the pending action and restore normal interruption (#909).
 - Deferred blind transfers fail closed when initial or final admission is rejected, including ownership changes during predial preparation (#908).
 

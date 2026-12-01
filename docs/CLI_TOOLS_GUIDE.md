@@ -321,8 +321,7 @@ filesystem must support directory fsync. This includes entries left by a failed 
 The backup step has a 30-second progress deadline; retry with a
 new destination during a quieter period if it expires. Do not use `immutable=1`
 for a live source or copy its WAL/SHM files independently. See the
-[host backup access policy](AGENTS.md#host-backup-access-policy) and
-[restore procedure](PRODUCTION_DEPLOYMENT.md#disaster-recovery-procedure).
+[tested backup and restore procedure](BACKUP_AND_RESTORE.md).
 
 When reporting a failure, include `docker compose version`, `docker buildx version`,
 the selected ref, and sanitized update output. Versions must come from the

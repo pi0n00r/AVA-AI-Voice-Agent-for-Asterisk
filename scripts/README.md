@@ -80,7 +80,7 @@ This document summarizes the utilities under `scripts/` and when to use them.
 - `scripts/backup_sqlite.py`
   - Creates a verified standalone SQLite snapshot, including committed WAL data, without changing live file permissions. Run as the database owner or root; use an owned `0700` destination directory. Publishes a new `0600` file after snapshot verification and refuses overwrites. Synchronization failure returns nonzero and can leave an unconfirmed output; do not treat it as a complete backup.
   - Usage: `python3 scripts/backup_sqlite.py /actual/host/path/agents.db /private/backup/agents.db`
-  - See [backup access policy](../docs/AGENTS.md#host-backup-access-policy) and [backup/restore procedure](../docs/PRODUCTION_DEPLOYMENT.md#backup-and-disaster-recovery).
+  - See the [tested backup and restore procedure](../docs/BACKUP_AND_RESTORE.md).
 
 - `scripts/update-recover.sh`
   - Host-side recovery for Admin UI update planner failures, stale updater images, mixed `.git`/`.agent` ownership, and local tracked source edits that need an explicit retain/overwrite/abort decision.

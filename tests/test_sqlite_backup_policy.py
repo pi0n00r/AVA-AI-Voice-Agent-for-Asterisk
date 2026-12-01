@@ -29,7 +29,7 @@ def backup(source, destination):
 
 
 def documented_block(contains):
-    document = (ROOT / "docs/PRODUCTION_DEPLOYMENT.md").read_text()
+    document = (ROOT / "docs/BACKUP_AND_RESTORE.md").read_text()
     blocks = re.findall(r"^[ ]*```bash\n(.*?)^[ ]*```", document, re.MULTILINE | re.DOTALL)
     return textwrap.dedent(next(block for block in blocks if contains in block))
 
