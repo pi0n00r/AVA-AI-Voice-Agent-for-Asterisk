@@ -21,6 +21,11 @@ on:
         required: false
         default: true
         type: boolean
+      gpu_only:
+        description: Build only the CUDA Local AI image for an existing source SHA
+        required: false
+        default: false
+        type: boolean
   pull_request:
     branches: [bajaj/maintained]
     paths:
@@ -63,7 +68,7 @@ env:
 
 jobs:
   validate:
-    if: github.event_name != 'workflow_dispatch' || inputs.release_version == ''
+    if: github.event_name != 'workflow_dispatch' || (inputs.release_version == '' && !inputs.gpu_only)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,7 +109,7 @@ jobs:
 
   publish:
     needs: validate
-    if: github.event_name != 'workflow_dispatch' || inputs.release_version == ''
+    if: github.event_name != 'workflow_dispatch' || (inputs.release_version == '' && !inputs.gpu_only)
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -118,6 +123,9 @@ jobs:
             context: .
           - name: ava-local-ai
             file: local_ai_server/Dockerfile
+            context: local_ai_server
+          - name: ava-local-ai-gpu
+            file: local_ai_server/Dockerfile.gpu
             context: local_ai_server
           - name: ava-starter-asterisk
             file: deploy/docker/asterisk/Dockerfile
@@ -154,6 +162,47 @@ jobs:
           provenance: mode=max
           sbom: true
 
+  publish-local-ai-gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu_only
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.AVA_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact source checkout
+        run: |
+          if [[ ! "$AVA_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "AVA_SOURCE_SHA must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$AVA_SOURCE_SHA"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/ava-local-ai-gpu
+          tags: |
+            type=raw,value=maintained
+            type=raw,value=sha-${{ env.AVA_SOURCE_SHA }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.AVA_SOURCE_SHA }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: local_ai_server
+          file: local_ai_server/Dockerfile.gpu
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: true
+
   retag-release:
     if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
     runs-on: ubuntu-24.04
@@ -181,7 +230,7 @@ jobs:
             exit 1
           fi
 
-          for name in ava-ai-engine ava-admin-ui ava-local-ai ava-starter-asterisk; do
+          for name in ava-ai-engine ava-admin-ui ava-local-ai ava-local-ai-gpu ava-starter-asterisk; do
             source="ghcr.io/${OWNER}/${name}:sha-${SOURCE_SHA}"
             versioned="ghcr.io/${OWNER}/${name}:${RELEASE_VERSION}"
             tags=(--tag "$versioned")
