@@ -189,6 +189,9 @@ RUN if [ "$INCLUDE_KOKORO" = "true" ]; then \
 # --- Stage 2: Final Runtime Image (CUDA runtime) ---
 FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
 
+# Keep the final-image verification aligned with the optional builder dependency.
+ARG INCLUDE_KOKORO=true
+
 # Build argument to optionally include Kroko embedded server
 ARG INCLUDE_KROKO_EMBEDDED=false
 
@@ -250,6 +253,9 @@ COPY --from=builder /opt/python /opt/python
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 RUN python -c "import sys, ssl, sqlite3; assert sys.version_info[:2] == (3, 11); assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 0"
+RUN if [ "$INCLUDE_KOKORO" = "true" ]; then \
+        python -c "import torch; from kokoro import KPipeline; assert torch.version.cuda, 'CUDA-enabled PyTorch is required for GPU Kokoro'; print('GPU Kokoro package ready (torch CUDA', torch.version.cuda + ')')"; \
+    fi
 COPY --from=builder --chown=appuser:appuser /opt/silero-cache /app/models/tts/silero
 
 # Copy application source code
