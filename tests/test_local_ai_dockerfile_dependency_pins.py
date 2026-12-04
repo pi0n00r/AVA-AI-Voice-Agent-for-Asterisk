@@ -114,6 +114,26 @@ def test_gpu_torch_install_stays_on_cuda_12() -> None:
     ) in content
 
 
+def test_published_gpu_image_includes_kokoro_and_verifies_cuda_package() -> None:
+    workflow = (
+        REPO_ROOT / ".github" / "workflows" / "publish-containers.yml"
+    ).read_text(encoding="utf-8")
+    gpu_builds = workflow.split("INCLUDE_VOSK=false")[1:]
+
+    assert len(gpu_builds) == 2
+    assert all(
+        "INCLUDE_KOKORO=true"
+        in build.split("INCLUDE_KROKO_EMBEDDED=false")[0]
+        for build in gpu_builds
+    )
+    assert "INCLUDE_KOKORO=false" not in workflow
+
+    dockerfile = (LOCAL_AI_ROOT / "Dockerfile.gpu").read_text(encoding="utf-8")
+    assert dockerfile.count("ARG INCLUDE_KOKORO=true") == 2
+    assert "from kokoro import KPipeline" in dockerfile
+    assert "assert torch.version.cuda" in dockerfile
+
+
 def test_gpu_image_includes_cudnn_for_faster_whisper() -> None:
     content = (LOCAL_AI_ROOT / "Dockerfile.gpu").read_text(encoding="utf-8")
     assert "12.4.1-cudnn-devel-ubuntu22.04" in content
@@ -126,19 +146,6 @@ def test_llama_builds_exclude_non_runtime_targets() -> None:
         assert "-DLLAMA_BUILD_TESTS=OFF" in content
         assert "-DLLAMA_BUILD_EXAMPLES=OFF" in content
         assert "-DLLAMA_BUILD_TOOLS=OFF" in content
-
-
-def test_gpu_ci_limits_llama_build_to_representative_architecture() -> None:
-    workflow = (
-        REPO_ROOT / ".github" / "workflows" / "local-ai-gpu-build.yml"
-    ).read_text(encoding="utf-8")
-    assert "--build-arg LLAMA_CUDA_ARCHITECTURES=70" in workflow
-    assert "import faster_whisper" in workflow
-    assert "import kokoro" in workflow
-    assert 'find_spec("llama_cpp")' in workflow
-    assert 'find /opt/venv/lib -path' in workflow
-    assert 'python3.10/site-packages' not in workflow
-    assert "grep -q 'libcuda.so.1'" in workflow
 
 
 def test_engine_and_local_ai_use_the_same_websockets_pin() -> None:

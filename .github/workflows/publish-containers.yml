@@ -134,7 +134,7 @@ jobs:
               INCLUDE_WHISPER_CPP=false
               INCLUDE_TONE=false
               INCLUDE_PIPER=false
-              INCLUDE_KOKORO=false
+              INCLUDE_KOKORO=true
               INCLUDE_MELOTTS=false
               INCLUDE_SILERO=false
               INCLUDE_LLAMA=false
@@ -222,7 +222,7 @@ jobs:
             INCLUDE_WHISPER_CPP=false
             INCLUDE_TONE=false
             INCLUDE_PIPER=false
-            INCLUDE_KOKORO=false
+            INCLUDE_KOKORO=true
             INCLUDE_MELOTTS=false
             INCLUDE_SILERO=false
             INCLUDE_LLAMA=false
