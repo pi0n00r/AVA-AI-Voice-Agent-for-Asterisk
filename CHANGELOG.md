@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.5.6] - 2026-12-03
+
+Merge upstream through `17e221f9`, retaining the maintained fork's security,
+deployment, dual-stack, transfer-ownership, and recovery boundaries.
+
+### Added
+
+- OpenAI Realtime providers support Semantic VAD eagerness and input noise
+  reduction through aligned runtime, Admin UI, save validation and diagnostics.
+
+### Fixed
+
+- Locally stored Kokoro models move to the configured GPU when available and
+  retain a logged CPU fallback.
+- Local AI TTS is low-pass filtered before telephone-rate downsampling to avoid
+  high-frequency aliasing.
+- Admin configuration tests use the shipped deployment defaults when the
+  maintained source correctly excludes an operator's live configuration.
+
+### Release correction
+
+- The Kokoro GPU and telephone-rate filtering changes were described in the
+  v7.7.5.5 notes before their source commits were merged. v7.7.5.6 contains the
+  corresponding implementation and tests.
+
 ## [7.7.5.5] - 2026-12-01
 
 Merge upstream through `838606b9`, retaining the maintained fork's security,
@@ -14,6 +39,8 @@ deployment, dual-stack, transfer-ownership, and recovery boundaries.
 
 ### Fixed
 
+- A Kokoro model loaded from the local model folder now uses the GPU when CUDA is available, with a logged CPU fallback if GPU placement fails (for example, insufficient VRAM). `KPipeline` only chooses a device when it builds the model itself, so the locally loaded `KModel` stayed on the CPU even on GPU builds, adding seconds of TTS latency per sentence.
+- Local AI TTS output (for example Kokoro at 24 kHz) is low-pass filtered before it is downsampled to telephone audio, including negotiated PCM output. `audioop.ratecv` interpolates without band-limiting, so speech energy above 4 kHz, mainly "s" and "sh" sounds, folded back into the 8 kHz speech band and sounded like a lisp on calls. A 5.5 kHz test tone now leaves under 1% of its level in the 8 kHz output instead of almost all of it. Short clips retain their sample count before resampling; streaming STT packet conversion and upsampling are unchanged.
 - Configuration exports fail without a ZIP when an existing Agents snapshot cannot be verified, and report absent/included Agents consistently in a manifest, download status and UI instead of silently omitting the database (#922).
 - Document owner-only Agents backup access and use verified private SQLite snapshots in host backup examples, with WAL-aware backup/restore regression coverage (#915).
 - The Barge-in page clears its partial-reload restart fallback after a successful status refresh confirms that no restart is needed, preventing a later status outage from offering an obsolete restart action.
@@ -58,6 +85,7 @@ Thanks to `hkjarral` for both upstream changes.
 
 ### Added
 
+- OpenAI Realtime full-agent GA providers support opt-in Semantic VAD/eagerness and input noise reduction with optional strength through aligned Admin UI, save validation and runtime payloads. Existing Server VAD defaults and other providers remain unchanged; unsupported Push to Talk is no longer offered (#926).
 - Conversation completion destinations for `hangup_call.next_step`, global/Agent Admin controls, opt-in survey guidance, and custom dialplan destinations for mid-call blind transfers (#904). Existing calls retain farewell-and-hangup defaults; uncertain redirects preserve caller ownership.
 
 ## [7.7.5.2] - 2026-11-25
