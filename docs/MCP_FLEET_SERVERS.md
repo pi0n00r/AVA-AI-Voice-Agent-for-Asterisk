@@ -54,6 +54,27 @@ intended Agent. Keep the public Extn 7 receptionist limited to its established
 transfer/message-taking surface. Assign fleet MCP tools only to the private
 operator-facing Extn 6 Agent after catalog review and synthetic validation.
 
+### Optional MCP error detail
+
+Set `share_error_text: true` on an individual server only when its returned
+error text is suitable for the model and caller context:
+
+```yaml
+mcp:
+  servers:
+    bridgette:
+      transport: streamable-http
+      url: https://example.invalid/mcp
+      share_error_text: true
+```
+
+When enabled, AVA appends a whitespace-normalized, 300-character maximum copy
+of the server's `isError` text to the generic tool failure message. This lets
+the model act on instructions such as requesting a missing field instead of
+blindly retrying. The option is off by default and does not expose masked raw
+exceptions. It is not a privacy boundary: MCP result content must already be
+appropriate for the selected Agent.
+
 For provider-neutral appointment booking through a self-hosted calendar, see
 [Appointment booking providers](Appointment-booking-providers.md). The MCP
 route is the first-class extension boundary; Ava does not require Calendly or
