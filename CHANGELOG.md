@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.5.7] - 2026-12-04
+
+Merge upstream through `62737b16`, retaining the maintained fork's security,
+deployment, dual-stack, transfer-ownership, and recovery boundaries.
+
+### Added
+
+- MCP servers may opt in to `share_error_text: true` so a normalized,
+  300-character server error can help the model recover from a failed tool
+  call. The default remains unchanged and this setting is not a privacy
+  boundary.
+
+### Release correction
+
+- The opt-in MCP error detail was described in the v7.7.5.3 notes before its
+  source was merged. v7.7.5.7 contains the implementation, configuration,
+  documentation, and tests.
+
 ## [7.7.5.6] - 2026-12-03
 
 Merge upstream through `17e221f9`, retaining the maintained fork's security,
