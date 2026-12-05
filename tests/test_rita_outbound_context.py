@@ -71,8 +71,8 @@ def test_pin_true_requires_native_observed_continuation_and_utf8_limit():
 
 
 def test_context_url_uses_existing_hostname_and_router_prefix():
-    assert rita_context_url("https://vip.bajaj.com/aimee-router/v1/message-deposit") == "https://vip.bajaj.com/aimee-router/v1/internal-calls/context"
-    assert rita_context_url("https://vip.bajaj.com/aimee-router/v1/handoff") == "https://vip.bajaj.com/aimee-router/v1/internal-calls/context"
+    assert rita_context_url("https://voice.example.invalid/operator-router/v1/message-deposit") == "https://voice.example.invalid/operator-router/v1/internal-calls/context"
+    assert rita_context_url("https://voice.example.invalid/operator-router/v1/handoff") == "https://voice.example.invalid/operator-router/v1/internal-calls/context"
 
 
 @pytest.mark.asyncio
@@ -82,7 +82,7 @@ async def test_hydration_reuses_private_auth_without_model_visible_ids(monkeypat
     ref = "a" * 64
     engine.ari_client = SimpleNamespace(send_command=AsyncMock(return_value={"value": ref if readback != "malformed-reference" else "BAD"}))
     engine.session_store = SimpleNamespace(upsert_call=AsyncMock())
-    config = SimpleNamespace(url="https://vip.bajaj.com/aimee-router/v1/message-deposit",
+    config = SimpleNamespace(url="https://voice.example.invalid/operator-router/v1/message-deposit",
                              headers={"Authorization": "Bearer private-fixture-token"})
     engine._tool_registry_for_session = Mock(return_value=SimpleNamespace(get=lambda name: SimpleNamespace(config=config) if name == "pbx_message_deposit" else None))
     engine._tool_config_for_session = Mock(return_value={})
@@ -92,7 +92,7 @@ async def test_hydration_reuses_private_auth_without_model_visible_ids(monkeypat
         observed.append(probe)
         assert parameters == {}
         assert context.call_id == "native-ARI-fixture-001"
-        assert probe.config.url == "https://vip.bajaj.com/aimee-router/v1/internal-calls/context"
+        assert probe.config.url == "https://voice.example.invalid/operator-router/v1/internal-calls/context"
         assert probe.config.timeout_ms == 5000
         assert probe.config.headers == config.headers
         assert json.loads(probe.config.body_template) == {"call_id": "{call_id}", "request_ref": ref}
