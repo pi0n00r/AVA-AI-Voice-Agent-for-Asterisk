@@ -39,6 +39,7 @@ on:
       - main.py
       - requirements.txt
       - scripts/build_docker_bundle.py
+      - scripts/verify_gpu_overlay.py
       - scripts/model_setup.sh
       - src/**
       - tests/test_docker_distribution.py
@@ -56,6 +57,7 @@ on:
       - main.py
       - requirements.txt
       - scripts/build_docker_bundle.py
+      - scripts/verify_gpu_overlay.py
       - scripts/model_setup.sh
       - src/**
 
@@ -75,6 +77,7 @@ jobs:
         with:
           ref: ${{ env.AVA_SOURCE_SHA }}
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify exact source checkout
         run: |
           if [[ ! "$AVA_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -90,6 +93,7 @@ jobs:
       - run: PYTHONPATH=admin_ui/backend pytest -q tests/test_docker_distribution.py
       - run: bash -n deploy/docker/install.sh scripts/model_setup.sh deploy/docker/asterisk/entrypoint.sh
       - run: python -m compileall -q deploy/docker/asterisk/render_config.py scripts/build_docker_bundle.py
+      - run: python scripts/verify_gpu_overlay.py
       - name: Build self-contained Docker package
         run: python scripts/build_docker_bundle.py --version "${AVA_SOURCE_SHA::12}" --source-ref "$AVA_SOURCE_SHA" --output dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -125,20 +129,8 @@ jobs:
             file: local_ai_server/Dockerfile
             context: local_ai_server
           - name: ava-local-ai-gpu
-            file: local_ai_server/Dockerfile.gpu
+            file: local_ai_server/Dockerfile.gpu.overlay
             context: local_ai_server
-            build_args: |
-              INCLUDE_VOSK=false
-              INCLUDE_SHERPA=false
-              INCLUDE_FASTER_WHISPER=true
-              INCLUDE_WHISPER_CPP=false
-              INCLUDE_TONE=false
-              INCLUDE_PIPER=false
-              INCLUDE_KOKORO=true
-              INCLUDE_MELOTTS=false
-              INCLUDE_SILERO=false
-              INCLUDE_LLAMA=false
-              INCLUDE_KROKO_EMBEDDED=false
           - name: ava-starter-asterisk
             file: deploy/docker/asterisk/Dockerfile
             context: .
@@ -208,25 +200,13 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: local_ai_server
-          file: local_ai_server/Dockerfile.gpu
+          file: local_ai_server/Dockerfile.gpu.overlay
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64
           provenance: mode=max
           sbom: true
-          build-args: |
-            INCLUDE_VOSK=false
-            INCLUDE_SHERPA=false
-            INCLUDE_FASTER_WHISPER=true
-            INCLUDE_WHISPER_CPP=false
-            INCLUDE_TONE=false
-            INCLUDE_PIPER=false
-            INCLUDE_KOKORO=true
-            INCLUDE_MELOTTS=false
-            INCLUDE_SILERO=false
-            INCLUDE_LLAMA=false
-            INCLUDE_KROKO_EMBEDDED=false
 
   retag-release:
     if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
