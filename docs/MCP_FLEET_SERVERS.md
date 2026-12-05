@@ -9,27 +9,29 @@ deployment environment, never in YAML, logs, source, or Admin UI receipts.
 mcp:
   enabled: true
   servers:
-    bridgette:
+    files:
       transport: streamable-http
-      url: https://bridgette.bajaj.com/mcp
-      defaults: {timeout_ms: 15000}
-    isla:
-      transport: streamable-http
-      url: https://isla.bajaj.com/mcp/codex
+      url: https://files.example.invalid/mcp
       headers:
-        Authorization: "Bearer ${ISLA_AUTH_TOKEN}"
+        Authorization: "Bearer ${FILES_MCP_TOKEN}"
+      defaults: {timeout_ms: 15000}
+    messaging:
+      transport: streamable-http
+      url: https://messaging.example.invalid/mcp
+      headers:
+        Authorization: "Bearer ${MESSAGING_MCP_TOKEN}"
       defaults: {timeout_ms: 15000}
     notes:
       transport: streamable-http
-      url: https://notes.bajaj.com/mcp
+      url: https://notes.example.invalid/mcp
       headers:
-        Authorization: "Bearer ${TRILIUM_ETAPI_TOKEN}"
+        Authorization: "Bearer ${NOTES_MCP_TOKEN}"
       defaults: {timeout_ms: 15000}
-    n8n:
+    automation:
       transport: streamable-http
-      url: https://booltool.bajaj.com/mcp-server/http
+      url: https://automation.example.invalid/mcp
       headers:
-        Authorization: "Bearer ${N8N_MCP_SERVER_API_KEY}"
+        Authorization: "Bearer ${AUTOMATION_MCP_TOKEN}"
       defaults: {timeout_ms: 15000}
 ```
 
@@ -50,9 +52,8 @@ diagnostics.
 
 MCP tools remain in-call tools. Global discovery does not expose a tool to a
 caller: select provider-safe `mcp_<server>_<tool>` names explicitly on the
-intended Agent. Keep the public Extn 7 receptionist limited to its established
-transfer/message-taking surface. Assign fleet MCP tools only to the private
-operator-facing Extn 6 Agent after catalog review and synthetic validation.
+intended Agent. Assign each tool only after catalog review and synthetic
+validation for that Agent's caller-facing role.
 
 ### Optional MCP error detail
 
@@ -62,7 +63,7 @@ error text is suitable for the model and caller context:
 ```yaml
 mcp:
   servers:
-    bridgette:
+    files:
       transport: streamable-http
       url: https://example.invalid/mcp
       share_error_text: true
@@ -83,8 +84,8 @@ another hosted scheduling vendor.
 ## Production acceptance
 
 1. Validate protected environment and YAML without printing values.
-2. Prove all four servers return non-empty catalogs from `ai_engine`.
+2. Prove every configured server returns a non-empty catalog from `ai_engine`.
 3. Confirm `/mcp/status` contains no headers or tokens.
-4. Confirm Extn 7 Agent tools are byte/semantic unchanged.
+4. Confirm unrelated Agent tool assignments are byte/semantic unchanged.
 5. Restart only `ai_engine` at zero active calls.
 6. Read back source hashes, status, catalogs, and Agent assignments.

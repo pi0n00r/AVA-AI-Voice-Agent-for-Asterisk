@@ -7,6 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.6] - 2026-12-05
+
+Align the maintained fork with upstream 7.7.6 while retaining its deployment,
+dual-stack, transfer-ownership, privacy, and recovery boundaries. The existing
+OpenAI-compatible speech-to-text endpoint and local STT WebSocket remain part
+of the maintained runtime. This release supersedes the fork's intervening
+7.7.5.x maintenance releases.
+
+7.7.6 is the stepping stone to AVA 8.0. Every 7.x server reaches 8.0 by updating
+to 7.7.6 first, running **Prepare for 8.0**, and then updating to 8.0 once it is
+published. Released from verified main `8bcf8dd2`, covering 18 merged PRs after
+v7.7.5 (#905, #907, #908, #910, #916, #917, #918, #919, #923, #924, #927, #928,
+#929, #930, #932, #933, #937 and #940) plus the 8.0 preparation work. There is no data
+migration and no new service; the Compose layout is unchanged from 7.7.5. See the
+[upgrade and migration notes](docs/MIGRATION.md#v775-to-v776),
+[Prepare for 8.0](docs/PREPARE_FOR_8.md) and
+[validation matrix](docs/baselines/golden/v7.7.6-validation-matrix.md).
+
+Validation: 14 live calls on `8bcf8dd2` (seven providers and pipelines, each on AudioSocket and ExternalMedia) passed; the remaining matrix rows were not run for this release and are disclosed in the [release notes](docs/releases/v7.7.6.md). The 7.7.5 → 7.7.6 Updates-page hop on the FreePBX 17 box is recorded after the tag.
+
+### Added
+
+- **Prepare for 8.0** on the Updates page: a bounded check of server and storage, installation access, accounts, Agents and settings, active calls, backup and AVA 8.0 availability, each with Pass, Attention or Needs action, a plain reason and what to do next. It writes temporary test files and may start short measurement containers; it never changes settings, accounts or calls.
+- `agent prepare-8` runs the same checks from the server's command line and shows the same results as the page.
+- The Prepare for 8.0 backup step shows a command to run on the server; AVA's host backup tool stops the services, saves and verifies a private copy, restarts the services, and leaves a completion record that the page verifies. A verified backup stays valid for 24 hours.
+- Operators who back up another way (for example a virtual machine snapshot) can record "Your own backup (not verified by AVA)" instead; backup is recommended, never required.
+- AVA saves the preparation result right before an update to 8.0 starts; it is valid for 15 minutes and for the server exactly as checked. Until 8.0 is published, the page says "AVA 8.0 is not available yet."
+- `agent update --skip-prepare` skips only the check that AVA 8.0 is published and ready for this server. All other checks still apply, including accounts/configuration, source, admission, calls and ownership; the unsupported skip is recorded.
+- Updates can mark an interrupted update as stopped after AVA verifies again that its runner is gone; this releases the reservation without stopping containers, restoring files or deleting the job or its backup.
+- Conversation completion destinations for `hangup_call.next_step`, with global and per-Agent Admin controls, opt-in survey guidance, and custom dialplan destinations for mid-call blind transfers. Existing calls keep the farewell-and-hangup default (#905).
+- OpenAI Realtime full-agent providers support opt-in Semantic VAD with eagerness, and input noise reduction with optional strength, in the Admin UI, save validation and runtime. Server VAD defaults and other providers are unchanged (#927).
+- MCP servers can opt in to `share_error_text: true` to append server-provided error text to the generic `message` for an `isError` result, letting the LLM act on reasons such as "ask the caller for their name first". The appended text is normalized and trimmed to 300 characters. The default message is unchanged; raw nested `result` content can still reach the model with sharing disabled, so this setting is not a privacy boundary (#932).
+- Optional structured transfer recovery for modular pipelines using the OpenAI-compatible Chat Completions LLM adapter, off by default (`tools.transfer.structured_recovery.enabled`). Recovery requires a direct, unconditional connection request whose complete destination phrase matches the unconditional promise's transfer target, rather than an incidental destination mention. One non-streaming request offers and requires only `blind_transfer`; exactly one valid call must resolve uniquely to that destination. Failure attempts a clarification without retrying, subject to confirmed playback ownership in both response modes; history records it only after playback starts. Accepted interruptions invalidate recovery before STT finalizes or playback cleanup finishes. Cleanup cancels and awaits running aggregation-flush turns before releasing their adapters. The adapter reports `finish_reason` for streamed and non-streamed responses (#931, #933).
+
+### Changed
+
+- Web updates and the host `agent` CLI now use the same updater helper and CLI that AVA 8.0 uses, packaged with its runtime evidence and recovery modules, while keeping the 7.x Compose layout.
+- Update and rollback admission check Docker, storage layout, available resources and installation ownership before mutation. Ordinary service restarts and Local AI rebuilds do not inherit these update-only requirements.
+- Normal Web updates check the update plan before reserving a job, so a permission failure, timeout or cancelled preview cannot leave a starting job behind or launch a runner.
+- Recovery help and the ownership recovery templates point to the reviewed `release/7.7` branch or selected corrected 7.7.6 tag for the first hop and a corrected 8.x tag for the major hop.
+- Command-line recovery now refuses early, before it changes anything, when the host `python3` cannot copy a running database and the installation has Agents, Call History or Calendly data to preserve. This affects CentOS 7 and Sangoma Linux 7, whose built-in `python3` is 3.6; the refusal also applies to `--plan-only`. See [host Python for database preservation](docs/UPGRADE_7_7_6.md#host-python-for-database-preservation). The separate full-backup and restore tools are unaffected and still support Python 3.6.
+- `PATCH /api/agents/{slug}` rejects fields the Agent schema does not define with HTTP 422 and saves nothing; the Admin UI is unaffected, but API clients that echo a whole Agent record must drop read-only fields (#916).
+- OpenAI Realtime no longer offers the unsupported Push to Talk option (#927).
+- CI prepares Go modules on cold runners, resolves the complete cross-stack test dependencies, and uses portable test fixtures.
+- CI, Regression Hardening and Trivy workflows now also run on `release/*` branches and on pull requests into them; the Trivy job fails on a CRITICAL vulnerability that has a fix available (SARIF uploads are unchanged); a manual **Verify Published Release** workflow runs `check_release_docs.py --verify-published`; and `--release` rejects placeholders left in the current `CHANGELOG.md` release section.
+
+### Fixed
+
+- Host recovery, update preflight and preparation preserve Python 3.6 compatibility and support older host Git. Full-backup and restore launchers check the basic Python/SQLite prerequisite before changing state; recovery separately checks online-backup capability when databases need preserving. Prepare offers a read-only host check without treating container Python as host evidence.
+- Rollback guidance requires restoring a matching pre-upgrade snapshot and data instead of downgrading code over migrated data.
+- Admin pins the compatible OpenTelemetry API so fresh dependency installs do not break HTTP requests in FastAPI telemetry.
+- Update previews show component and mount-specific storage capacity before confirmation; first-hop guidance fetches the target-versioned recovery script to install the selected CLI and qualify rebuilt Admin’s preparation identity.
+- CLI resource checks run correctly on Linux when the embedded preflight exceeds the operating system’s single-argument limit.
+- CLI recovery verifies Admin’s writer identity and checkout mounts before sharing update directories, names the receiving group, and protects records from deletion by other group members while retaining Admin’s interrupted-job controls. Root-owned installations can save preparation selections; backups and private preparation records retain their access limits.
+- Ownership recovery leads with a guarded repair for an isolated `.git/index` mismatch. Preparation commands and recovery literals have visible code styling, and Advanced separates maintenance branches from development/automation refs without hiding either.
+- Read-only remote discovery uses the native Linux host network without changing networking for unrelated updater operations; target fixes do not retroactively repair an older installed Updates page.
+- Unavailable external-containerd proof warns for a verified 7.x → 7.7.6 hop; 8.0 still requires proof, and verified insufficient capacity still blocks either hop. The all-service build allowance is 17 GiB for the qualified default CPU Local AI profile, or 25 GiB for GPU/custom/unknown profiles, plus backup space. Both Updates and Prepare show component and mount-specific figures.
+- Updates preserve existing branch fetch mappings, treat upstream tracking as best-effort and retain source identity, pending Docker work and a guarded finish command after failure. Saved failed-job results remain accessible from Recent Runs.
+- Prepare for 8.0 observes ownership, accounts, settings and calls independently, so one missing engine observation does not erase other readable evidence. Mutation admission and source/receipt binding remain fail closed.
+
+- Prepare for 8.0 records the time after its checks finish, preventing an intermittent save refusal when a check crosses a second boundary.
+- Unverified-backup guidance offers recovery help or an operator-managed backup without treating backup verification as an upgrade requirement.
+- Google Live calls with a greeting no longer go silent when the caller speaks before the greeting starts: AVA holds caller audio until playback begins, for up to `barge_in.pre_greeting_input_suppress_ms` (default 8000 ms, 0 turns it off, **Advanced → Barge-in**) (#919).
+- The Barge-in page no longer offers an out-of-date restart after a status refresh confirms that no restart is needed (#919).
+- Local AI Kokoro voices loaded from the local model folder use the GPU when CUDA is available, with a logged CPU fallback, removing seconds of delay per sentence (#929).
+- Local AI speech is filtered before it is converted to telephone audio, so "s" and "sh" sounds no longer sound lisped on calls (#928).
+- Configuration exports fail without a ZIP when the Agents database cannot be copied safely, instead of silently leaving Agents out, and report whether Agents were included (#924).
+- `PATCH /api/agents/{slug}` returns HTTP 422 instead of 500 when `display_name` or `prompt` is sent as `null` (#917).
+- Grok keeps a completed blind-transfer handoff when the caller speaks, until playback finishes (#910).
+- Deferred blind transfers stop safely when the transfer is refused, including when call ownership changes while the transfer is being prepared (#908).
+- Google Live sessions that use MCP tools no longer fail at setup because of tool schema format (#907).
+- Check updates runs Git as the installation owner without replacing the Git index, recognizes unchanged binary files, and accepts only complete stable release tags.
+- An update whose browser connection was lost keeps its saved intent; Recent Runs shows whether it is running, stopped or unconfirmed instead of allowing a second update.
+- Command-line preparation reads the Agents database used by the running installation, checks the fetched update target, and leaves a failed-job result after a known admission refusal so a fresh attempt can proceed.
+- Update and rollback launches keep normal Docker timeouts after a short readiness check, and saving job records no longer slows the Admin UI.
+- Automatic transfer recovery now requires verified source-audio provenance and the guarded deferred dialplan path. Unsupported STT results retain ordinary dialogue. Recovery preserves original tool-entry presence, validates function-call response types/shapes, requires confirmed serial promise playback, and retains caller-input ownership through the final routing claim. Unicode route qualifiers are preserved (#933).
+- Structured transfer recovery rejects retracted requests/promises, preserves destination names such as "After Hours", and invalidates on accepted listening speech before STT finalizes. Recovered serial promises use playback ownership/history fences; malformed nested arguments clarify safely, and failed recovered transfers speak a fixed failure response without exposing routing diagnostics or retrying (#933).
+- Recovery rejects script recitations, keeps the queued transcript's speech snapshot through aggregation, and ignores protected post-TTS echo without changing STT delivery. Recovered tools wait for actual promise stream completion or confirmed stop. Recovery synthesis/startup has an independent eight-second deadline (#933).
+- Kokoro with a local model folder now uses `voices/<voice>.pt` from that folder when it exists. Previously the bare voice name made `KPipeline` download the voice from HuggingFace in every new container, so on a slow or offline link the first greeting after a rebuild timed out (#930).
+- Prepare completion loads the receipt binding from the packaged Admin layout; host preparation expands configuration placeholders on Python 3.6, and update pairing/build identity checks support older Git.
+- Automatic recovery stops when an existing database snapshot fails instead of proceeding without preserved data. Full-backup and restore checks honor configured engine health endpoints and retain safe endpoint diagnostics on refusal, account for temporary verification storage, and clean up owned staging volumes after a refused restore.
+
+### Security
+
+- Build the updater and released CLI with Go 1.26, force fixed Debian zlib/libzstd/PAM runtime package floors, and use Admin `urllib3>=2.8.0,<3` after compatibility review. The recorded arm64 candidate scan verified the runtime fixes; standalone release artifacts still require tag-build verification.
+- Include the updater and Admin images in CI Trivy build/scan/SARIF coverage, trigger scans for Admin frontend dependency changes, and preserve their scan artifacts.
+- The Admin UI keeps `agents.db` and its `-wal` and `-shm` files readable only by their owner where the system allows it, and checks and changes permissions on the same file even if a link is swapped during opening (#918).
+- Backup guidance keeps Agents data owner-only and uses verified private database snapshots in host backup examples (#923).
+- Host recovery refuses shared files and unsafe links before it changes file ownership.
+- The backup completion record contains no secrets or backup contents and does not loosen the permissions of the private backup.
+- The maintainer approved a fresh v7.7.6-only residual security exception, with remediation review due 2026-12-31 or the next stable tag, whichever comes first. The validation matrix retains exact scanned local image IDs and limits. New-candidate Admin confirmation and a tag-time rescan remain required; no previous waiver carries forward.
+
 ## [7.7.5.7] - 2026-12-04
 
 Merge upstream through `62737b16`, retaining the maintained fork's security,
@@ -100,12 +192,6 @@ Thanks to `hkjarral` for both upstream changes.
   failure, or false success when admission is no longer owned.
 
 - Google Live sends raw MCP tool schemas through `parametersJsonSchema`, preserving `$schema`, nested `additionalProperties`, and the original execution schema while allowing session setup to succeed (#906).
-
-### Added
-
-- MCP servers can opt in to `share_error_text: true` to append server-provided error text to the generic `message` for an `isError` result, letting the LLM act on reasons such as "ask the caller for their name first". The appended text is normalized and trimmed to 300 characters. The default message is unchanged; raw nested `result` content can still reach the model with sharing disabled, so this setting is not a privacy boundary.
-- OpenAI Realtime full-agent GA providers support opt-in Semantic VAD/eagerness and input noise reduction with optional strength through aligned Admin UI, save validation and runtime payloads. Existing Server VAD defaults and other providers remain unchanged; unsupported Push to Talk is no longer offered (#926).
-- Conversation completion destinations for `hangup_call.next_step`, global/Agent Admin controls, opt-in survey guidance, and custom dialplan destinations for mid-call blind transfers (#904). Existing calls retain farewell-and-hangup defaults; uncertain redirects preserve caller ownership.
 
 ## [7.7.5.2] - 2026-11-25
 
