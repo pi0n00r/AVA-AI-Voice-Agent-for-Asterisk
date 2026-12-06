@@ -103,12 +103,16 @@ async def test_outbound_amd_human_path_marks_caller_before_attach(monkeypatch):
         async def set_attempt_gate_result(self, *args, **kwargs):
             return None
 
+        async def get_campaign(self, campaign_id):
+            assert campaign_id == "campaign-123"
+            return {"consent_enabled": 0, "default_context": "sales"}
+
         async def set_lead_state(self, *args, **kwargs):
             return None
 
     class _FakeAriClient:
         async def set_channel_var(self, *args, **kwargs):
-            return None
+            return True
 
     engine.outbound_store = _FakeOutboundStore()
     engine.ari_client = _FakeAriClient()
