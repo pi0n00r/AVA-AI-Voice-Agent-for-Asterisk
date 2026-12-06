@@ -67,6 +67,22 @@ def outbound_flag_enabled(value: Any, *, default: bool) -> bool:
         return default
 
 
+def _campaign_start_snapshot(campaign: Dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        _as_str(campaign.get("status")).strip().lower(),
+        _as_str(campaign.get("updated_at_utc")).strip(),
+        outbound_flag_enabled(campaign.get("voicemail_drop_enabled"), default=True),
+        _as_str(campaign.get("voicemail_drop_media_uri")).strip(),
+        outbound_flag_enabled(campaign.get("consent_enabled"), default=False),
+        _as_str(campaign.get("consent_media_uri")).strip(),
+        _as_str(campaign.get("timezone")).strip(),
+        _as_str(campaign.get("run_start_at_utc")).strip(),
+        _as_str(campaign.get("run_end_at_utc")).strip(),
+        _as_str(campaign.get("daily_window_start_local")).strip(),
+        _as_str(campaign.get("daily_window_end_local")).strip(),
+    )
+
+
 def _normalize_agent_routing_method(value: Any, default: str = "ai_agent") -> str:
     method = _as_str(value).strip().lower()
     if method in {"ai_agent", "ai_context"}:
@@ -601,7 +617,18 @@ class OutboundStore:
 
         return await self._run(_sync)
 
-    async def set_campaign_status(self, campaign_id: str, status: str, *, cancel_pending: bool = False) -> Dict[str, Any]:
+    async def set_campaign_status(
+        self,
+        campaign_id: str,
+        status: str,
+        *,
+        cancel_pending: bool = False,
+        expected_start_media: Optional[Dict[str, Any]] = None,
+        require_pending_leads: bool = False,
+        precommit_guard: Optional[
+            Callable[[], Optional[Callable[[], None]]]
+        ] = None,
+    ) -> Dict[str, Any]:
         if not self._enabled:
             raise RuntimeError("OutboundStore disabled")
 
@@ -613,6 +640,7 @@ class OutboundStore:
             now = _utcnow_iso()
             with self._lock:
                 conn = self._get_connection()
+                postcommit_cleanup: Optional[Callable[[], None]] = None
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     current = conn.execute(
@@ -621,7 +649,27 @@ class OutboundStore:
                     if current is None:
                         raise KeyError("campaign not found")
                     if status == "running":
-                        validate_voicemail_recording(dict(current))
+                        current_campaign = dict(current)
+                        if (
+                            expected_start_media is not None
+                            and _campaign_start_snapshot(current_campaign)
+                            != _campaign_start_snapshot(expected_start_media)
+                        ):
+                            raise ValueError("campaign changed during start verification")
+                        if require_pending_leads:
+                            pending = conn.execute(
+                                """
+                                SELECT COUNT(*) AS count
+                                FROM outbound_leads
+                                WHERE campaign_id = ? AND state = 'pending'
+                                """,
+                                (campaign_id,),
+                            ).fetchone()
+                            if pending is None or int(pending["count"] or 0) <= 0:
+                                raise ValueError("no pending leads to dial")
+                        validate_voicemail_recording(current_campaign)
+                        if precommit_guard is not None:
+                            postcommit_cleanup = precommit_guard()
                     cur = conn.execute(
                         "UPDATE outbound_campaigns SET status = ?, updated_at_utc = ? WHERE id = ?",
                         (status, now, campaign_id),
@@ -639,7 +687,11 @@ class OutboundStore:
                         )
                     conn.commit()
                 finally:
-                    conn.close()
+                    try:
+                        conn.close()
+                    finally:
+                        if postcommit_cleanup is not None:
+                            postcommit_cleanup()
             return self.get_campaign_sync(campaign_id)
 
         return await self._run(_sync)

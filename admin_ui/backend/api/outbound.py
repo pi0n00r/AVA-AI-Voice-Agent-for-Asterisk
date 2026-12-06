@@ -11,21 +11,28 @@ MVP scope:
 """
 
 import audioop
+import aiohttp
+import asyncio
 import csv
+import hashlib
 import io
 import json
 import logging
 import os
 import re
+import stat
 import sys
+import threading
+import time
 import uuid
 import wave
 import zipfile
 from datetime import date, datetime, time as datetime_time, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -38,10 +45,16 @@ if project_root not in sys.path:
 from src.audio.resampler import resample_audio
 from src.core.outbound_config import VOICEMAIL_RECORDING_REQUIRED, voicemail_drop_enabled
 from services.credential_spans import credential_spans
+from services import remote_pbx_media
 from services.yaml_secrets import _fingerprint, _marker, has_markers
 from services.private_inputs import PrivateInputRoute
 from src.core.outbound_schedule import normalize_outbound_daily_window
 from src.core.outbound_store import outbound_flag_enabled
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - production containers are Linux
+    fcntl = None  # type: ignore
 
 try:
     from zoneinfo import ZoneInfo, available_timezones
@@ -52,6 +65,41 @@ except Exception:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/outbound", tags=["outbound"], route_class=PrivateInputRoute)
+
+_pending_probe_cleanup: set[str] = set()
+_media_thread_lock = threading.RLock()
+_LOCAL_MEDIA_FINGERPRINT_MAX_BYTES = 1024 * 1024 * 1024
+
+
+def _acquire_media_mutation_lock():
+    """Serialize media replacement with the final Start transaction."""
+    _media_thread_lock.acquire()
+    descriptor: int | None = None
+    try:
+        media_dir = _media_dir()
+        os.makedirs(media_dir, exist_ok=True)
+        descriptor = os.open(
+            os.path.join(media_dir, ".aava-media.lock"),
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+    except Exception:
+        if descriptor is not None:
+            os.close(descriptor)
+        _media_thread_lock.release()
+        raise
+
+    def release() -> None:
+        try:
+            if fcntl is not None:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+            _media_thread_lock.release()
+
+    return release
 
 def _dotenv_value(key: str) -> Optional[str]:
     """Read a key from the project's `.env` file (best-effort)."""
@@ -80,16 +128,766 @@ def _get_outbound_store():
 
 
 def _media_dir() -> str:
-    # SECURITY: Keep media dir anchored to the known, docker-mounted location.
-    # Avoid using a fully user-controlled path via env var (CodeQL path-injection).
-    return "/mnt/asterisk_media/ai-generated"
+    return str(remote_pbx_media.MEDIA_ROOT)
+
+
+def _delivery(
+    filename: str,
+    configuration: remote_pbx_media.MediaConfiguration | None = None,
+) -> tuple[str, str]:
+    try:
+        return remote_pbx_media.media_delivery_for_filename(
+            filename, configuration=configuration
+        )
+    except remote_pbx_media.RemoteMediaConfigurationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _delivery_uri(
+    filename: str,
+    configuration: remote_pbx_media.MediaConfiguration | None = None,
+) -> str:
+    uri, _mode = _delivery(filename, configuration)
+    return uri
+
+
+def _persist_ulaw(prefix: str, ulaw_data: bytes) -> tuple[str, str]:
+    filename = f"{prefix}-{uuid.uuid4().hex[:10]}.ulaw"
+    media_uri, delivery_mode = _delivery(filename)
+    if (
+        delivery_mode in {"shared", "http"}
+        and len(ulaw_data) > remote_pbx_media.remote_prompt_max_bytes()
+    ):
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "Remote outbound prompts may not exceed "
+                f"{remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS} seconds."
+            ),
+        )
+    if delivery_mode == "http" and len(ulaw_data) > _vm_upload_max_bytes():
+        raise HTTPException(
+            status_code=413,
+            detail="Converted recording exceeds AAVA_VM_UPLOAD_MAX_BYTES.",
+        )
+    release_media_lock = _acquire_media_mutation_lock()
+    temporary = ""
+    try:
+        media_dir = _media_dir()
+        path = os.path.join(media_dir, filename)
+        temporary = f"{path}.tmp-{uuid.uuid4().hex}"
+        with open(temporary, "xb") as handle:
+            handle.write(ulaw_data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+        release_media_lock()
+    return media_uri, delivery_mode
+
+
+def _ari_url(resource: str) -> str:
+    host = remote_pbx_media.setting("ASTERISK_HOST", "127.0.0.1", live=False).strip()
+    scheme = remote_pbx_media.setting("ASTERISK_ARI_SCHEME", "http", live=False).lower()
+    if scheme not in {"http", "https"}:
+        raise HTTPException(status_code=409, detail="ASTERISK_ARI_SCHEME must be http or https")
+    try:
+        port = int(remote_pbx_media.setting("ASTERISK_ARI_PORT", "8088", live=False))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="ASTERISK_ARI_PORT is invalid") from exc
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{scheme}://{host}:{port}/ari/{resource.lstrip('/')}"
+
+
+def _ari_credentials() -> tuple[str, str]:
+    username = remote_pbx_media.setting("ASTERISK_ARI_USERNAME", live=False) or remote_pbx_media.setting("ARI_USERNAME", live=False)
+    password = remote_pbx_media.setting("ASTERISK_ARI_PASSWORD", live=False) or remote_pbx_media.setting("ARI_PASSWORD", live=False)
+    if not username or not password:
+        raise HTTPException(
+            status_code=409,
+            detail="ARI credentials are required to verify remote PBX media delivery.",
+        )
+    return username, password
+
+
+def _ari_ssl_verify() -> bool:
+    return remote_pbx_media.setting("ASTERISK_ARI_SSL_VERIFY", "true", live=False).lower() not in {
+        "0", "false", "no",
+    }
+
+
+def _ari_events_url() -> str:
+    parsed = urlsplit(_ari_url("events"))
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    return urlunsplit((scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _ari_connection_snapshot() -> Dict[str, Any]:
+    base = _ari_url("").rstrip("/")
+    parsed = urlsplit(base)
+    events_scheme = "wss" if parsed.scheme == "https" else "ws"
+    events_url = urlunsplit(
+        (events_scheme, parsed.netloc, f"{parsed.path}/events", "", "")
+    )
+    username, password = _ari_credentials()
+    return {
+        "base_url": base,
+        "events_url": events_url,
+        "username": username,
+        "password": password,
+        "ssl_verify": _ari_ssl_verify(),
+    }
+
+
+async def _ari_request_json(
+    method: str,
+    resource: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    json_body: Optional[Dict[str, Any]] = None,
+    expected_statuses: tuple[int, ...] = (200,),
+    connection: Optional[Dict[str, Any]] = None,
+) -> Any:
+    connection = connection or _ari_connection_snapshot()
+    timeout = aiohttp.ClientTimeout(total=5)
+    try:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            auth=aiohttp.BasicAuth(connection["username"], connection["password"]),
+        ) as session:
+            async with session.request(
+                method,
+                f"{connection['base_url']}/{resource.lstrip('/')}",
+                params=params,
+                json=json_body,
+                ssl=connection["ssl_verify"],
+            ) as response:
+                if response.status not in expected_statuses:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Remote PBX media verification failed (ARI HTTP {response.status}).",
+                    )
+                if response.status in {204, 404}:
+                    return None
+                return await response.json(content_type=None)
+    except HTTPException:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX media verification could not reach Asterisk ARI.",
+        ) from exc
+
+
+async def _ari_get_json(resource: str) -> Any:
+    return await _ari_request_json("GET", resource)
+
+
+async def _assert_http_media_module() -> None:
+    module = await _ari_get_json("asterisk/modules/res_http_media_cache.so")
+    if not isinstance(module, dict) or str(module.get("status") or "").lower() != "running":
+        raise HTTPException(
+            status_code=409,
+            detail="Asterisk res_http_media_cache is not running for remote media delivery.",
+        )
+
+
+def _deadline_remaining(deadline: float) -> float:
+    return max(0.0, deadline - asyncio.get_running_loop().time())
+
+
+def _regular_media_revision(path: Path, *, max_bytes: int) -> str:
+    """Hash one small prompt while proving the opened inode stayed unchanged."""
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
+        opened_before = os.fstat(descriptor)
+        linked = os.stat(path, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(opened_before.st_mode)
+            or not stat.S_ISREG(linked.st_mode)
+            or (opened_before.st_dev, opened_before.st_ino)
+            != (linked.st_dev, linked.st_ino)
+        ):
+            raise OSError("prompt is not the opened regular file")
+        if opened_before.st_size > max_bytes:
+            raise HTTPException(
+                status_code=409,
+                detail="The selected outbound recording exceeds the supported size limit.",
+            )
+        digest = hashlib.sha256()
+        remaining = max_bytes + 1
+        bytes_read = 0
+        while remaining > 0:
+            chunk = os.read(descriptor, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            bytes_read += len(chunk)
+            remaining -= len(chunk)
+            if bytes_read > max_bytes:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The selected outbound recording exceeds the supported size limit.",
+                )
+        opened_after = os.fstat(descriptor)
+        if (
+            opened_before.st_size,
+            opened_before.st_mtime_ns,
+            opened_before.st_ctime_ns,
+        ) != (
+            opened_after.st_size,
+            opened_after.st_mtime_ns,
+            opened_after.st_ctime_ns,
+        ):
+            raise OSError("prompt changed while it was being verified")
+        return hashlib.sha256(
+            (
+                f"{opened_after.st_dev}:{opened_after.st_ino}:"
+                f"{opened_after.st_size}:{opened_after.st_mtime_ns}:"
+                f"{digest.hexdigest()}"
+            ).encode("ascii")
+        ).hexdigest()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="The selected outbound recording changed or is not a regular file.",
+        ) from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _media_content_revisions(
+    media_uris: List[str],
+    configuration: remote_pbx_media.MediaConfiguration | None = None,
+) -> Dict[str, str]:
+    revisions: Dict[str, str] = {}
+    snapshot = configuration or remote_pbx_media.media_configuration_snapshot()
+    mode = snapshot.mode
+    max_bytes = _LOCAL_MEDIA_FINGERPRINT_MAX_BYTES
+    if mode == "shared":
+        max_bytes = remote_pbx_media.remote_prompt_max_bytes()
+    elif mode == "http":
+        max_bytes = min(max_bytes, remote_pbx_media.remote_prompt_max_bytes())
+    for raw_uri in media_uris:
+        uri = str(raw_uri or "").strip()
+        path: Path | None = None
+        if mode == "http":
+            name = remote_pbx_media.signed_filename_from_uri(
+                uri, allow_probe=False, configuration=snapshot
+            )
+            if name:
+                path = remote_pbx_media.media_path(name)
+        elif uri.startswith("sound:ai-generated/"):
+            base = _safe_ai_generated_basename(uri)
+            resolved = _find_media_ulaw_path(base)
+            if resolved:
+                path = Path(resolved)
+        if path is not None:
+            revisions[uri] = _regular_media_revision(path, max_bytes=max_bytes)
+    return revisions
+
+
+def _assert_media_content_revisions(
+    media_uris: List[str],
+    expected: Dict[str, str],
+    configuration: remote_pbx_media.MediaConfiguration | None = None,
+) -> None:
+    if _media_content_revisions(media_uris, configuration) != expected:
+        raise HTTPException(
+            status_code=409,
+            detail="An outbound recording changed during start verification.",
+        )
+
+
+async def _media_content_revisions_before_deadline(
+    media_uris: List[str],
+    deadline: float,
+    configuration: remote_pbx_media.MediaConfiguration | None = None,
+) -> Dict[str, str]:
+    remaining = _deadline_remaining(deadline)
+    if remaining <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX media qualification exceeded its request deadline.",
+        )
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_media_content_revisions, media_uris, configuration),
+            timeout=remaining,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX media qualification exceeded its request deadline.",
+        ) from exc
+
+
+async def _assert_media_content_revisions_before_deadline(
+    media_uris: List[str],
+    expected: Dict[str, str],
+    deadline: float,
+    configuration: remote_pbx_media.MediaConfiguration | None = None,
+) -> None:
+    current = await _media_content_revisions_before_deadline(
+        media_uris, deadline, configuration
+    )
+    if current != expected:
+        raise HTTPException(
+            status_code=409,
+            detail="An outbound recording changed during start verification.",
+        )
+
+
+async def _cleanup_probe_resource(
+    resource: str,
+    *,
+    connection: Dict[str, Any],
+    deadline: float,
+    register: bool = True,
+) -> bool:
+    """Retry a generated ARI resource until it is gone or the deadline expires."""
+    if register:
+        _pending_probe_cleanup.add(resource)
+    for attempt in range(3):
+        remaining = _deadline_remaining(deadline)
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait_for(
+                _ari_request_json(
+                    "DELETE",
+                    resource,
+                    expected_statuses=(204, 404),
+                    connection=connection,
+                ),
+                timeout=min(5.0, remaining),
+            )
+            _pending_probe_cleanup.discard(resource)
+            return True
+        except (HTTPException, asyncio.TimeoutError):
+            if attempt < 2 and _deadline_remaining(deadline) > 0.25:
+                await asyncio.sleep(0.25)
+    return False
+
+
+async def _retry_pending_probe_cleanup(
+    *, connection: Dict[str, Any], deadline: float
+) -> None:
+    for resource in tuple(sorted(_pending_probe_cleanup)):
+        if resource not in _pending_probe_cleanup:
+            continue
+        if not await _cleanup_probe_resource(
+            resource, connection=connection, deadline=deadline, register=False
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A previous remote PBX media probe still requires cleanup.",
+            )
+
+
+async def _cleanup_probe_resources(
+    resources: tuple[str, ...], *, connection: Dict[str, Any], deadline: float
+) -> bool:
+    results = []
+    for resource in resources:
+        results.append(
+            await _cleanup_probe_resource(
+                resource, connection=connection, deadline=deadline
+            )
+        )
+    return all(results)
+
+
+async def _probe_http_media_on_pbx(
+    media_uri: str,
+    *,
+    timeout_seconds: float = 30.0,
+    deadline: float | None = None,
+) -> None:
+    """Make the remote PBX fetch exact media without creating a call channel."""
+    loop = asyncio.get_running_loop()
+    hard_deadline = deadline or (
+        loop.time() + remote_pbx_media.START_QUALIFICATION_TIMEOUT_SECONDS
+    )
+    operation_deadline = (
+        hard_deadline - remote_pbx_media.START_QUALIFICATION_CLEANUP_RESERVE_SECONDS
+    )
+    if operation_deadline <= loop.time():
+        raise HTTPException(status_code=409, detail="Remote PBX media qualification timed out.")
+    bridge_id = f"aava-media-probe-{uuid.uuid4().hex}"
+    playback_id = f"aava-media-probe-{uuid.uuid4().hex}"
+    application = f"aava-media-probe-{uuid.uuid4().hex}"
+    playback_resource = f"playbacks/{playback_id}"
+    bridge_resource = f"bridges/{bridge_id}"
+    succeeded = False
+    cleanup_failed = False
+    connection = _ari_connection_snapshot()
+    try:
+        await _retry_pending_probe_cleanup(
+            connection=connection, deadline=operation_deadline
+        )
+        session_timeout = max(1.0, _deadline_remaining(operation_deadline))
+        timeout = aiohttp.ClientTimeout(total=session_timeout)
+        async with asyncio.timeout_at(operation_deadline):
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.ws_connect(
+                    connection["events_url"],
+                    params={
+                        "app": application,
+                        "subscribeAll": "true",
+                    },
+                    auth=aiohttp.BasicAuth(connection["username"], connection["password"]),
+                    ssl=connection["ssl_verify"],
+                ) as events:
+                    await _ari_request_json(
+                        "POST",
+                        bridge_resource,
+                        params={"type": "holding", "name": bridge_id},
+                        expected_statuses=(200, 201),
+                        connection=connection,
+                    )
+                    await _ari_request_json(
+                        "POST",
+                        f"{bridge_resource}/play/{playback_id}",
+                        json_body={"media": media_uri, "announcer_format": "ulaw"},
+                        expected_statuses=(200, 201),
+                        connection=connection,
+                    )
+                    playback_deadline = min(
+                        operation_deadline, loop.time() + float(timeout_seconds)
+                    )
+                    while True:
+                        remaining = playback_deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        message = await asyncio.wait_for(events.receive(), timeout=remaining)
+                        if message.type == aiohttp.WSMsgType.TEXT:
+                            event = json.loads(message.data)
+                            playback = event.get("playback") if isinstance(event, dict) else None
+                            if (
+                                isinstance(event, dict)
+                                and event.get("type") == "PlaybackFinished"
+                                and isinstance(playback, dict)
+                                and str(playback.get("id") or "") == playback_id
+                            ):
+                                succeeded = str(playback.get("state") or "").lower() == "done"
+                                break
+                        elif message.type in {
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.ERROR,
+                        }:
+                            break
+    except HTTPException:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX media verification could not observe terminal playback.",
+        ) from exc
+    finally:
+        resources = (playback_resource, bridge_resource)
+        # Register both generated IDs before the first await. A requester
+        # disconnect can cancel this probe at any cleanup suspension point.
+        _pending_probe_cleanup.update(resources)
+        cleanup_task = asyncio.create_task(
+            _cleanup_probe_resources(
+                resources, connection=connection, deadline=hard_deadline
+            )
+        )
+        try:
+            cleanup_failed = not await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            remaining = _deadline_remaining(hard_deadline)
+            if remaining > 0:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(cleanup_task), timeout=remaining
+                    )
+                except (asyncio.TimeoutError, HTTPException):
+                    pass
+            raise
+        if cleanup_failed:
+            logger.warning(
+                "Could not remove all remote media probe resources playback=%s bridge=%s",
+                playback_id,
+                bridge_id,
+            )
+    if cleanup_failed:
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX media probe cleanup could not be confirmed.",
+        )
+    if not succeeded:
+        raise HTTPException(
+            status_code=409,
+            detail="The remote PBX could not retrieve the selected HTTP media.",
+        )
+
+
+async def _assert_remote_media_available(
+    media_uri: str,
+    *,
+    deadline: float | None = None,
+    configuration: remote_pbx_media.MediaConfiguration | None = None,
+) -> None:
+    uri = str(media_uri or "").strip()
+    try:
+        snapshot = configuration or remote_pbx_media.media_configuration_snapshot()
+        mode = snapshot.mode
+    except remote_pbx_media.RemoteMediaConfigurationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if mode == "unconfigured":
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX media delivery is not configured.",
+        )
+    if mode == "local":
+        if uri.startswith(("sound:http://", "sound:https://")):
+            if remote_pbx_media.looks_like_ava_media_uri(uri):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The selected Ava HTTP recording is incompatible with local remote-media mode.",
+                )
+            await _assert_http_media_module()
+            await _probe_http_media_on_pbx(
+                uri,
+                timeout_seconds=float(remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS),
+                deadline=deadline,
+            )
+        return
+
+    if mode == "http":
+        if (
+            remote_pbx_media.looks_like_ava_media_uri(uri)
+            and not remote_pbx_media.uri_targets_media_endpoint(
+                uri, configuration=snapshot
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The selected Ava media URL does not match the active HTTP media endpoint.",
+            )
+        signed_filename = remote_pbx_media.signed_filename_from_uri(
+            uri, allow_probe=False, configuration=snapshot
+        )
+        if (
+            remote_pbx_media.uri_targets_media_endpoint(
+                uri, configuration=snapshot
+            )
+            and not signed_filename
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The selected Ava media URL has an invalid signature.",
+            )
+        if signed_filename:
+            media_path = remote_pbx_media.media_path(signed_filename)
+            if not media_path.is_file():
+                raise HTTPException(status_code=409, detail="The selected outbound recording is missing from Ava.")
+            media_size = media_path.stat().st_size
+            if media_size > snapshot.upload_max_bytes:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The selected outbound recording exceeds AAVA_VM_UPLOAD_MAX_BYTES.",
+                )
+            if media_size > remote_pbx_media.remote_prompt_max_bytes():
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The selected remote outbound prompt exceeds "
+                        f"{remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS} seconds."
+                    ),
+                )
+            probe_timeout = max(10.0, (media_size / 8000.0) + 5.0)
+            probe_uri = remote_pbx_media.probe_media_uri_for_filename(
+                signed_filename,
+                lifetime_seconds=120,
+                configuration=snapshot,
+            )
+        elif not uri.startswith(("sound:http://", "sound:https://")):
+            raise HTTPException(
+                status_code=409,
+                detail="HTTP remote-media mode requires a valid sound:http(s) URI.",
+            )
+        else:
+            probe_timeout = float(remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS)
+            probe_uri = uri
+        await _assert_http_media_module()
+        await _probe_http_media_on_pbx(
+            probe_uri, timeout_seconds=probe_timeout, deadline=deadline
+        )
+        return
+
+    if mode == "shared" and uri.startswith("sound:") and not uri.startswith(
+        ("sound:http://", "sound:https://")
+    ):
+        probe_timeout = float(remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS)
+        if uri.startswith("sound:ai-generated/"):
+            base = _safe_ai_generated_basename(uri)
+            media_path = _find_media_ulaw_path(base)
+            if not media_path:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The selected outbound recording is missing from Ava.",
+                )
+            media_size = os.path.getsize(media_path)
+            if media_size > remote_pbx_media.remote_prompt_max_bytes():
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The selected remote outbound prompt exceeds "
+                        f"{remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS} seconds."
+                    ),
+                )
+            probe_timeout = max(10.0, (media_size / 8000.0) + 5.0)
+        await _probe_http_media_on_pbx(
+            uri, timeout_seconds=probe_timeout, deadline=deadline
+        )
+        return
+
+    raise HTTPException(
+        status_code=409,
+        detail=f"The selected outbound recording is incompatible with {mode} remote-media mode.",
+    )
+
+
+async def _qualify_start_media(
+    media_uris: List[str],
+    http_request: Optional[Request],
+    *,
+    deadline: float | None = None,
+    disconnected: threading.Event | None = None,
+) -> tuple[remote_pbx_media.MediaConfiguration, Dict[str, str], float] | None:
+    if not media_uris:
+        return None
+
+    media_uris = list(dict.fromkeys(media_uris))
+    loop = asyncio.get_running_loop()
+    deadline = deadline or (
+        loop.time() + remote_pbx_media.START_QUALIFICATION_TIMEOUT_SECONDS
+    )
+    try:
+        configuration = remote_pbx_media.media_configuration_snapshot()
+    except remote_pbx_media.RemoteMediaConfigurationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    media_revisions = await _media_content_revisions_before_deadline(
+        media_uris, deadline, configuration
+    )
+
+    async def run_checks() -> List[Any]:
+        return await asyncio.gather(
+            *(
+                _assert_remote_media_available(
+                    uri, deadline=deadline, configuration=configuration
+                )
+                for uri in media_uris
+            ),
+            return_exceptions=True,
+        )
+
+    checks = asyncio.create_task(run_checks())
+    try:
+        while not checks.done():
+            remaining = _deadline_remaining(deadline)
+            if remaining <= 0:
+                checks.cancel()
+                try:
+                    await checks
+                except asyncio.CancelledError:
+                    pass
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote PBX media qualification exceeded its request deadline.",
+                )
+            done, _pending = await asyncio.wait(
+                {checks}, timeout=min(0.25, remaining)
+            )
+            if done:
+                break
+            if disconnected is not None and disconnected.is_set():
+                checks.cancel()
+                try:
+                    await checks
+                except asyncio.CancelledError:
+                    pass
+                raise HTTPException(
+                    status_code=409,
+                    detail="Campaign start was canceled because the requester disconnected.",
+                )
+            if http_request is not None and await http_request.is_disconnected():
+                checks.cancel()
+                try:
+                    await checks
+                except asyncio.CancelledError:
+                    pass
+                raise HTTPException(
+                    status_code=409,
+                    detail="Campaign start was canceled because the requester disconnected.",
+                )
+        results = await checks
+    finally:
+        if not checks.done():
+            checks.cancel()
+
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    if http_request is not None and await http_request.is_disconnected():
+        raise HTTPException(
+            status_code=409,
+            detail="Campaign start was canceled because the requester disconnected.",
+        )
+    if disconnected is not None and disconnected.is_set():
+        raise HTTPException(
+            status_code=409,
+            detail="Campaign start was canceled because the requester disconnected.",
+        )
+    try:
+        if (
+            remote_pbx_media.media_configuration_snapshot().revision
+            != configuration.revision
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Remote PBX media configuration changed during start verification.",
+            )
+    except remote_pbx_media.RemoteMediaConfigurationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await _assert_media_content_revisions_before_deadline(
+        media_uris, media_revisions, deadline, configuration
+    )
+    return configuration, media_revisions, deadline
+
+
+async def _watch_request_disconnect(
+    request: Request, disconnected: threading.Event
+) -> None:
+    while not disconnected.is_set():
+        if await request.is_disconnected():
+            disconnected.set()
+            return
+        await asyncio.sleep(0.05)
 
 def _vm_upload_max_bytes() -> int:
     try:
-        # Default: 12MB (enough for ~30s stereo 44.1k WAV) while still preventing abuse.
-        return max(1, int(os.getenv("AAVA_VM_UPLOAD_MAX_BYTES", "12582912")))
-    except Exception:
-        return 12582912
+        return remote_pbx_media.upload_max_bytes()
+    except remote_pbx_media.RemoteMediaConfigurationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _lead_import_max_bytes() -> int:
@@ -194,6 +992,8 @@ class RecordingRow(BaseModel):
     media_uri: str
     filename: str
     size_bytes: int = 0
+    delivery_ready: bool = True
+    delivery_error: Optional[str] = None
 
 
 def _find_media_ulaw_path(base: str) -> Optional[str]:
@@ -231,6 +1031,9 @@ def _media_uri_exists(media_uri: str) -> bool:
 
 def _safe_ai_generated_basename(media_uri: str) -> str:
     uri = (media_uri or "").strip()
+    signed_filename = remote_pbx_media.signed_filename_from_uri(uri)
+    if signed_filename:
+        return signed_filename[:-5]
     if not uri.startswith("sound:ai-generated/"):
         raise HTTPException(status_code=400, detail="media_uri must be in sound:ai-generated/")
     raw_base = uri.split("sound:ai-generated/", 1)[1].strip()
@@ -256,12 +1059,60 @@ def _ulaw_to_wav_bytes(ulaw_data: bytes) -> bytes:
     return buf.getvalue()
 
 def _read_media_ulaw(media_uri: str) -> bytes:
+    signed_filename = remote_pbx_media.signed_filename_from_uri(media_uri)
+    if signed_filename:
+        signed_path = remote_pbx_media.media_path(signed_filename)
+        if signed_path.is_file() and not signed_path.is_symlink():
+            with open(signed_path, "rb") as handle:
+                return handle.read()
+        raise HTTPException(status_code=404, detail="Media file not found on server")
     base = _safe_ai_generated_basename(media_uri)
     ulaw_path = _find_media_ulaw_path(base)
     if ulaw_path:
         with open(ulaw_path, "rb") as f:
             return f.read()
     raise HTTPException(status_code=404, detail="Media file not found on server")
+
+
+def _qualified_default_media_uri(media_uri: str) -> Optional[str]:
+    base = _safe_ai_generated_basename(media_uri)
+    path = _find_media_ulaw_path(base)
+    if not path or os.path.islink(path):
+        return None
+    try:
+        configuration = remote_pbx_media.media_configuration_snapshot()
+        size_bytes = int(os.path.getsize(path))
+        media_uri, _delivery_mode = _recording_delivery(
+            os.path.basename(path), size_bytes, configuration
+        )
+        return media_uri
+    except (HTTPException, OSError, remote_pbx_media.RemoteMediaConfigurationError):
+        return None
+
+
+def _recording_delivery(
+    filename: str,
+    size_bytes: int,
+    configuration: remote_pbx_media.MediaConfiguration,
+) -> tuple[str, str]:
+    media_uri, delivery_mode = _delivery(filename, configuration)
+    if (
+        delivery_mode in {"shared", "http"}
+        and size_bytes > remote_pbx_media.remote_prompt_max_bytes()
+    ):
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "Remote outbound prompt exceeds "
+                f"{remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS} seconds."
+            ),
+        )
+    if delivery_mode == "http" and size_bytes > configuration.upload_max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail="Recording exceeds AAVA_VM_UPLOAD_MAX_BYTES.",
+        )
+    return media_uri, delivery_mode
 
 def _convert_upload_to_ulaw(data: bytes, ext: str) -> bytes:
     if not data:
@@ -296,14 +1147,15 @@ def _convert_upload_to_ulaw(data: bytes, ext: str) -> bytes:
         frames, _ = resample_audio(frames, fr, 8000)
     return audioop.lin2ulaw(frames, 2)
 
-@router.get("/recordings", response_model=List[RecordingRow])
-async def list_recordings():
-    """
-    List available recordings in the shared media directory.
 
-    These are selectable by campaigns and can be reused across campaigns by referencing `media_uri`.
-    """
+def _convert_and_persist_upload(
+    prefix: str, data: bytes, ext: str
+) -> tuple[str, str]:
+    return _persist_ulaw(prefix, _convert_upload_to_ulaw(data, ext))
+
+def _list_recordings_sync() -> List[RecordingRow]:
     media_dir = _media_dir()
+    configuration = remote_pbx_media.media_configuration_snapshot()
     try:
         os.makedirs(media_dir, exist_ok=True)
     except Exception:
@@ -317,20 +1169,45 @@ async def list_recordings():
             filename = entry
             base = entry[: -len(Path(entry).suffix)] if Path(entry).suffix else entry
             path = os.path.join(media_dir, entry)
+            regular_file = os.path.isfile(path) and not os.path.islink(path)
             try:
-                size_bytes = int(os.path.getsize(path))
+                size_bytes = int(os.path.getsize(path)) if regular_file else 0
             except Exception:
                 size_bytes = 0
+            delivery_ready = regular_file
+            delivery_error = None if regular_file else "Recording is not a direct regular file"
+            media_uri = f"sound:ai-generated/{base}"
+            if regular_file:
+                try:
+                    media_uri, _delivery_mode = _recording_delivery(
+                        entry, size_bytes, configuration
+                    )
+                except (HTTPException, ValueError) as exc:
+                    delivery_ready = False
+                    delivery_error = str(exc.detail if isinstance(exc, HTTPException) else exc)
+            else:
+                media_uri = f"sound:ai-generated/{base}"
             rows.append(
                 RecordingRow(
-                    media_uri=f"sound:ai-generated/{base}",
+                    media_uri=media_uri,
                     filename=filename,
                     size_bytes=size_bytes,
+                    delivery_ready=delivery_ready,
+                    delivery_error=delivery_error,
                 )
             )
     except Exception:
         return []
     return rows
+
+
+@router.get("/recordings", response_model=List[RecordingRow])
+async def list_recordings():
+    """List recordings without blocking unrelated Admin requests on file I/O."""
+    try:
+        return await asyncio.to_thread(_list_recordings_sync)
+    except remote_pbx_media.RemoteMediaConfigurationError:
+        return []
 
 @router.get("/recordings/preview.wav")
 async def preview_recording_wav(media_uri: str = Query(...)):
@@ -359,19 +1236,11 @@ async def upload_recording_to_library(kind: str = Query("generic"), file: Upload
     if raw_name and not _SAFE_NAME_RE.match(raw_name):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
-    media_dir = _media_dir()
-    os.makedirs(media_dir, exist_ok=True)
-    unique = f"outbound-recording-{uuid.uuid4().hex[:10]}.ulaw"
-    path = os.path.join(media_dir, unique)
-
     data = await file.read()
-    ulaw_data = _convert_upload_to_ulaw(data, ext)
-
-    with open(path, "wb") as f:
-        f.write(ulaw_data)
-
-    media_uri = f"sound:ai-generated/{unique[:-5]}"
-    return {"media_uri": media_uri}
+    media_uri, delivery_mode = await asyncio.to_thread(
+        _convert_and_persist_upload, "outbound-recording", data, ext
+    )
+    return {"media_uri": media_uri, "delivery_mode": delivery_mode}
 
 def _detect_server_timezone() -> str:
     """
@@ -673,11 +1542,13 @@ async def create_campaign(req: CampaignCreateRequest):
         raise HTTPException(400, "Enter a complete media URI for a new campaign.")
     try:
         if payload.get("voicemail_drop_enabled") and not (payload.get("voicemail_drop_media_uri") or "").strip():
-            if _media_uri_exists(DEFAULT_VOICEMAIL_MEDIA_URI):
-                payload["voicemail_drop_media_uri"] = DEFAULT_VOICEMAIL_MEDIA_URI
+            default_uri = _qualified_default_media_uri(DEFAULT_VOICEMAIL_MEDIA_URI)
+            if default_uri:
+                payload["voicemail_drop_media_uri"] = default_uri
         if payload.get("consent_enabled") and not (payload.get("consent_media_uri") or "").strip():
-            if _media_uri_exists(DEFAULT_CONSENT_MEDIA_URI):
-                payload["consent_media_uri"] = DEFAULT_CONSENT_MEDIA_URI
+            default_uri = _qualified_default_media_uri(DEFAULT_CONSENT_MEDIA_URI)
+            if default_uri:
+                payload["consent_media_uri"] = default_uri
     except Exception:
         pass
     return _campaign_view(await store.create_campaign(payload))
@@ -750,12 +1621,34 @@ async def delete_campaign(campaign_id: str):
 
 
 @router.post("/campaigns/{campaign_id}/status")
-async def set_campaign_status(campaign_id: str, req: CampaignStatusRequest):
+async def set_campaign_status(
+    campaign_id: str,
+    req: CampaignStatusRequest,
+    http_request: Request = None,
+):
     store = _get_outbound_store()
+    expected_start_media = None
+    expected_media_configuration: remote_pbx_media.MediaConfiguration | None = None
+    expected_media_content_revisions: Dict[str, str] = {}
+    expected_start_deadline: float | None = None
+    start_media_uris: List[str] = []
+    requester_disconnected = threading.Event()
+    disconnect_watcher: asyncio.Task | None = None
     try:
         # Guardrails: require enabled recordings before running.
         if req.status.strip().lower() == "running":
+            expected_start_deadline = (
+                time.monotonic()
+                + remote_pbx_media.START_QUALIFICATION_TIMEOUT_SECONDS
+            )
+            if http_request is not None:
+                disconnect_watcher = asyncio.create_task(
+                    _watch_request_disconnect(
+                        http_request, requester_disconnected
+                    )
+                )
             campaign = await store.get_campaign(campaign_id)
+            _validate_campaign_schedule_for_start(campaign)
             stats = await store.campaign_stats(campaign_id)
             lead_states = (stats or {}).get("lead_states") or {}
             pending = int(lead_states.get("pending") or 0)
@@ -773,6 +1666,7 @@ async def set_campaign_status(campaign_id: str, req: CampaignStatusRequest):
                         status_code=400,
                         detail=VOICEMAIL_RECORDING_REQUIRED,
                     )
+                start_media_uris.append(media_uri)
             if outbound_flag_enabled(campaign.get("consent_enabled"), default=False):
                 consent_uri = (campaign.get("consent_media_uri") or "").strip()
                 if not consent_uri:
@@ -780,12 +1674,127 @@ async def set_campaign_status(campaign_id: str, req: CampaignStatusRequest):
                         status_code=400,
                         detail="Consent gate is enabled but no consent recording is set. Upload consent before starting.",
                     )
-            _validate_campaign_schedule_for_start(campaign)
-        return _campaign_view(await store.set_campaign_status(campaign_id, req.status, cancel_pending=bool(req.cancel_pending)))
+                start_media_uris.append(consent_uri)
+            qualification = await _qualify_start_media(
+                start_media_uris,
+                None,
+                deadline=expected_start_deadline,
+                disconnected=requester_disconnected,
+            )
+            if qualification is not None:
+                (
+                    expected_media_configuration,
+                    expected_media_content_revisions,
+                    expected_start_deadline,
+                ) = qualification
+            expected_start_media = {
+                "status": campaign.get("status"),
+                "updated_at_utc": campaign.get("updated_at_utc"),
+                "voicemail_drop_enabled": campaign.get("voicemail_drop_enabled"),
+                "voicemail_drop_media_uri": campaign.get("voicemail_drop_media_uri"),
+                "consent_enabled": campaign.get("consent_enabled"),
+                "consent_media_uri": campaign.get("consent_media_uri"),
+                "timezone": campaign.get("timezone"),
+                "run_start_at_utc": campaign.get("run_start_at_utc"),
+                "run_end_at_utc": campaign.get("run_end_at_utc"),
+                "daily_window_start_local": campaign.get("daily_window_start_local"),
+                "daily_window_end_local": campaign.get("daily_window_end_local"),
+            }
+        if requester_disconnected.is_set():
+            raise HTTPException(
+                status_code=409,
+                detail="Campaign start was canceled because the requester disconnected.",
+            )
+        if expected_media_configuration is not None:
+            try:
+                current_revision = (
+                    remote_pbx_media.media_configuration_snapshot().revision
+                )
+            except remote_pbx_media.RemoteMediaConfigurationError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if current_revision != expected_media_configuration.revision:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote PBX media configuration changed before Start committed.",
+                )
+            if expected_start_deadline is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote PBX media qualification did not produce a deadline.",
+                )
+            await _assert_media_content_revisions_before_deadline(
+                start_media_uris,
+                expected_media_content_revisions,
+                expected_start_deadline,
+                expected_media_configuration,
+            )
+
+        def precommit_media_guard():
+            release_media_lock = (
+                _acquire_media_mutation_lock() if start_media_uris else None
+            )
+            completed = False
+            try:
+                if requester_disconnected.is_set():
+                    raise ValueError("requester disconnected before Start committed")
+                if time.monotonic() >= expected_start_deadline:
+                    raise ValueError("campaign Start qualification deadline expired")
+                if expected_media_configuration is not None:
+                    try:
+                        current_revision = (
+                            remote_pbx_media.media_configuration_snapshot().revision
+                        )
+                    except remote_pbx_media.RemoteMediaConfigurationError as exc:
+                        raise ValueError(str(exc)) from exc
+                    if current_revision != expected_media_configuration.revision:
+                        raise ValueError(
+                            "remote PBX media configuration changed before Start committed"
+                        )
+                    _assert_media_content_revisions(
+                        start_media_uris,
+                        expected_media_content_revisions,
+                        expected_media_configuration,
+                    )
+                    if (
+                        remote_pbx_media.media_configuration_snapshot().revision
+                        != expected_media_configuration.revision
+                    ):
+                        raise ValueError(
+                            "remote PBX media configuration changed before Start committed"
+                        )
+                    if time.monotonic() >= expected_start_deadline:
+                        raise ValueError("campaign Start qualification deadline expired")
+                if requester_disconnected.is_set():
+                    raise ValueError("requester disconnected before Start committed")
+                completed = True
+                return release_media_lock
+            finally:
+                if not completed and release_media_lock is not None:
+                    release_media_lock()
+
+        return _campaign_view(
+            await store.set_campaign_status(
+                campaign_id,
+                req.status,
+                cancel_pending=bool(req.cancel_pending),
+                expected_start_media=expected_start_media,
+                require_pending_leads=expected_start_media is not None,
+                precommit_guard=(
+                    precommit_media_guard if expected_start_media is not None else None
+                ),
+            )
+        )
     except KeyError:
         raise HTTPException(status_code=404, detail="Campaign not found")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        if disconnect_watcher is not None:
+            disconnect_watcher.cancel()
+            try:
+                await disconnect_watcher
+            except asyncio.CancelledError:
+                pass
 
 
 @router.get("/campaigns/{campaign_id}/stats")
@@ -957,58 +1966,19 @@ async def upload_voicemail_media(campaign_id: str, file: UploadFile = File(...))
     if not _SAFE_NAME_RE.match(raw_name):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
-    media_dir = _media_dir()
-    os.makedirs(media_dir, exist_ok=True)
-    unique = f"outbound-vm-{uuid.uuid4().hex[:10]}.ulaw"
-    path = os.path.join(media_dir, unique)
     data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Empty upload")
-    max_bytes = _vm_upload_max_bytes()
-    if len(data) > max_bytes:
-        raise HTTPException(status_code=400, detail=f"Upload too large (max {max_bytes} bytes)")
-
-    if ext == ".ulaw":
-        ulaw_data = data
-    else:
-        # Convert WAV (PCM) -> 8kHz μ-law so Asterisk Playback() can use it directly.
-        try:
-            with wave.open(io.BytesIO(data), "rb") as wavf:
-                nch = wavf.getnchannels()
-                sampwidth = wavf.getsampwidth()
-                fr = wavf.getframerate()
-                nframes = wavf.getnframes()
-                frames = wavf.readframes(nframes)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Invalid WAV file: {e}")
-
-        if nch not in (1, 2):
-            raise HTTPException(status_code=400, detail="WAV must be mono or stereo (1–2 channels)")
-        if sampwidth not in (1, 2, 3, 4):
-            raise HTTPException(status_code=400, detail="Unsupported WAV sample width")
-
-        # Normalize to 16-bit little-endian PCM for processing.
-        if sampwidth != 2:
-            frames = audioop.lin2lin(frames, sampwidth, 2)
-        if nch == 2:
-            # Downmix stereo -> mono.
-            frames = audioop.tomono(frames, 2, 0.5, 0.5)
-
-        # Resample to 8kHz if needed.
-        if fr != 8000:
-            frames, _ = resample_audio(frames, fr, 8000)
-
-        ulaw_data = audioop.lin2ulaw(frames, 2)
-
-    with open(path, "wb") as f:
-        f.write(ulaw_data)
-
-    media_uri = f"sound:ai-generated/{unique[:-5]}"
+    media_uri, delivery_mode = await asyncio.to_thread(
+        _convert_and_persist_upload, "outbound-vm", data, ext
+    )
     try:
         campaign = await store.update_campaign(campaign_id, {"voicemail_drop_media_uri": media_uri})
     except KeyError:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    return {"media_uri": media_uri, "campaign": _campaign_view(campaign)}
+    return {
+        "media_uri": media_uri,
+        "delivery_mode": delivery_mode,
+        "campaign": _campaign_view(campaign),
+    }
 
 @router.post("/campaigns/{campaign_id}/consent/upload")
 async def upload_consent_media(campaign_id: str, file: UploadFile = File(...)):
@@ -1022,52 +1992,19 @@ async def upload_consent_media(campaign_id: str, file: UploadFile = File(...)):
     if not _SAFE_NAME_RE.match(raw_name):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
-    media_dir = _media_dir()
-    os.makedirs(media_dir, exist_ok=True)
-    unique = f"outbound-consent-{uuid.uuid4().hex[:10]}.ulaw"
-    path = os.path.join(media_dir, unique)
     data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Empty upload")
-    max_bytes = _vm_upload_max_bytes()
-    if len(data) > max_bytes:
-        raise HTTPException(status_code=400, detail=f"Upload too large (max {max_bytes} bytes)")
-
-    if ext == ".ulaw":
-        ulaw_data = data
-    else:
-        try:
-            with wave.open(io.BytesIO(data), "rb") as wavf:
-                nch = wavf.getnchannels()
-                sampwidth = wavf.getsampwidth()
-                fr = wavf.getframerate()
-                nframes = wavf.getnframes()
-                frames = wavf.readframes(nframes)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Invalid WAV file: {e}")
-
-        if nch not in (1, 2):
-            raise HTTPException(status_code=400, detail="WAV must be mono or stereo (1–2 channels)")
-        if sampwidth not in (1, 2, 3, 4):
-            raise HTTPException(status_code=400, detail="Unsupported WAV sample width")
-
-        if sampwidth != 2:
-            frames = audioop.lin2lin(frames, sampwidth, 2)
-        if nch == 2:
-            frames = audioop.tomono(frames, 2, 0.5, 0.5)
-        if fr != 8000:
-            frames, _ = resample_audio(frames, fr, 8000)
-        ulaw_data = audioop.lin2ulaw(frames, 2)
-
-    with open(path, "wb") as f:
-        f.write(ulaw_data)
-
-    media_uri = f"sound:ai-generated/{unique[:-5]}"
+    media_uri, delivery_mode = await asyncio.to_thread(
+        _convert_and_persist_upload, "outbound-consent", data, ext
+    )
     try:
         campaign = await store.update_campaign(campaign_id, {"consent_media_uri": media_uri})
     except KeyError:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    return {"media_uri": media_uri, "campaign": _campaign_view(campaign)}
+    return {
+        "media_uri": media_uri,
+        "delivery_mode": delivery_mode,
+        "campaign": _campaign_view(campaign),
+    }
 
 
 @router.get("/campaigns/{campaign_id}/voicemail/preview.wav")
