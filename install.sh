@@ -482,9 +482,12 @@ ensure_env_file() {
 upsert_env() {
     local KEY="$1"; shift
     local VAL="$1"; shift
+    local SED_VAL
     # Replace existing (even if commented) or append
     if grep -qE "^[# ]*${KEY}=" .env; then
-        sed -i.bak -E "s|^[# ]*${KEY}=.*|${KEY}=${VAL}|" .env
+        # sed interprets backslash, ampersand and the delimiter in replacement text.
+        SED_VAL="$(printf '%s' "$VAL" | sed 's/[\\&|]/\\&/g')"
+        sed -i.bak -E "s|^[# ]*${KEY}=.*|${KEY}=${SED_VAL}|" .env
     else
         echo "${KEY}=${VAL}" >> .env
     fi

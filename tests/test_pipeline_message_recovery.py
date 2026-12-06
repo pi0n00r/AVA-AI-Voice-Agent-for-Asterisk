@@ -34,6 +34,8 @@ def _call(name=TOOL, args=ARGS):
 
 
 class _SavingTool:
+    name = TOOL
+
     def __init__(self, delay=0.0):
         self.calls, self.delay = [], delay
 
@@ -165,6 +167,89 @@ async def test_a_message_saved_while_recovery_ran_is_not_saved_twice():
     )
     session.tool_calls = [{"name": TOOL, "status": "success"}]  # the model called it itself on the next turn
     assert await task is None and engine.tool.calls == []
+
+
+@pytest.mark.asyncio
+async def test_normal_and_recovered_message_dispatch_share_one_claim():
+    session = _session()
+    engine = _engine(session, tool=_SavingTool(delay=0.05))
+    recovery = engine._pipeline_message_recovery(
+        call_id="c1",
+        session=session,
+        pipeline=SimpleNamespace(llm_adapter=_Recovering([_call()], delay=0.05)),
+        transcript_text=ASK,
+        context_for_llm={},
+        llm_options={"tools": [TOOL]},
+        response_text=REPLY,
+        finish_reason="stop",
+    )
+    normal = asyncio.create_task(
+        engine._execute_pipeline_tool_with_wait_ambience(
+            "c1",
+            engine.tool,
+            ARGS,
+            SimpleNamespace(expected_session=session),
+        )
+    )
+    recovered_result, normal_result = await asyncio.gather(recovery, normal)
+    assert recovered_result["status"] == "success"
+    assert normal_result["_message_delivery_coalesced"] is True
+    assert engine.tool.calls == [ARGS]
+
+
+@pytest.mark.asyncio
+async def test_recovery_waits_for_an_inflight_normal_message():
+    session = _session()
+    engine = _engine(session, tool=_SavingTool(delay=0.05))
+    normal = asyncio.create_task(
+        engine._execute_pipeline_tool_with_wait_ambience(
+            "c1",
+            engine.tool,
+            ARGS,
+            SimpleNamespace(expected_session=session),
+        )
+    )
+    await asyncio.sleep(0)
+    recovery = engine._pipeline_message_recovery(
+        call_id="c1",
+        session=session,
+        pipeline=SimpleNamespace(llm_adapter=_Recovering([_call()])),
+        transcript_text=ASK,
+        context_for_llm={},
+        llm_options={"tools": [TOOL]},
+        response_text=REPLY,
+        finish_reason="stop",
+    )
+    normal_result, recovered_result = await asyncio.gather(normal, recovery)
+    assert normal_result["status"] == "success"
+    assert recovered_result["_message_delivery_coalesced"] is True
+    assert engine.tool.calls == [ARGS]
+
+
+@pytest.mark.asyncio
+async def test_caller_controlled_deposit_is_not_recovered_without_readback():
+    session = _session()
+    engine = _engine(
+        session,
+        {"message_recovery": {"enabled": True, "tool": "pbx_message_deposit"}},
+    )
+    llm = _Recovering([_call(name="pbx_message_deposit")])
+    task = engine._pipeline_message_recovery(
+        call_id="c1",
+        session=session,
+        pipeline=SimpleNamespace(llm_adapter=llm),
+        transcript_text=ASK,
+        context_for_llm={},
+        llm_options={
+            "tools": ["pbx_message_deposit"],
+            "call_id_header_enabled": True,
+            "session_user_from_call_id": True,
+        },
+        response_text=REPLY,
+        finish_reason="stop",
+    )
+    assert task is None
+    assert llm.requests == []
 
 
 @pytest.mark.asyncio

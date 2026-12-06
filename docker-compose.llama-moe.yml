@@ -4,15 +4,17 @@
 # the KV cache on the GPU and the MoE expert weights in system RAM
 # (--n-cpu-moe). A model such as Qwen3-30B-A3B (Q4_K_M, about 18 GB) then runs on
 # an 8 GB GPU. Point a modular pipeline's `type: openai` LLM provider at
-# http://127.0.0.1:${LLAMA_MOE_PORT:-8081}/v1. See docs/LOCAL_ONLY_SETUP.md,
-# "Large MoE models on a small GPU".
+# http://llama_moe:${LLAMA_MOE_PORT:-8081}/v1. See the upstream v7.7.7
+# docs/LOCAL_ONLY_SETUP.md, "Large MoE models on a small GPU".
 #
 # Usage:
 #   LLAMA_MOE_MODEL_FILE=your-model-Q4_K_M.gguf \
-#     docker compose -f docker-compose.yml -f docker-compose.llama-moe.yml up -d llama_moe
+#     docker compose --project-directory . --env-file .env \
+#       -f deploy/docker/compose.yaml -f docker-compose.llama-moe.yml \
+#       up -d llama_moe
 #
 # Prerequisites: NVIDIA driver + nvidia-container-toolkit (as for
-# docker-compose.gpu.yml), the GGUF file in ${LLAMA_MOE_MODELS_DIR:-./models/llm},
+# the maintained GPU image), the GGUF file in ${LLAMA_MOE_MODELS_DIR:-./models/llm},
 # and enough free system RAM for the expert weights (model size + a few GB).
 #
 # Compose notes: each command argument must be its own quoted string, and the
@@ -24,15 +26,16 @@ services:
     # server-cuda-v<version> tag, or to ghcr.io/ggml-org/llama.cpp:server-cuda for the latest build.
     image: ${LLAMA_MOE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda-v1.1.1}
     container_name: llama_moe
-    network_mode: host
     restart: unless-stopped
+    networks:
+      - ava
     volumes:
       - ${LLAMA_MOE_MODELS_DIR:-./models/llm}:/models:ro
     command:
       - "-m"
       - "/models/${LLAMA_MOE_MODEL_FILE:?set LLAMA_MOE_MODEL_FILE to the GGUF file name}"
       - "--host"
-      - "${LLAMA_MOE_HOST:-127.0.0.1}"
+      - "${LLAMA_MOE_HOST:-0.0.0.0}"
       - "--port"
       - "${LLAMA_MOE_PORT:-8081}"
       - "--alias"

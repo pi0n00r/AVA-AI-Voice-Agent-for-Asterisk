@@ -325,14 +325,16 @@ BILLING = {
         ["Can I talk to billing please"],  # asked for billing, the model promised sales
         ["Sales please", "Actually, billing"],  # the latest destination the caller named is billing
         ["Is that sales or billing?"],  # named two
+        ["When is Sales open?"],  # a destination mention is not transfer authority
+        ["Please tell me the Sales opening hours"],
     ],
 )
-def test_a_complaint_needs_an_earlier_caller_turn_naming_only_that_destination(earlier):
+def test_a_complaint_needs_an_earlier_direct_request_for_that_destination(earlier):
     complaint = "You still haven't put me through."
     reply = "I'll put you through to sales now."
     assert Engine._transfer_recovery_destination(complaint, reply, BILLING, TOOLS, PREVIOUS, earlier) is None
     # Asking for sales and then complaining still works.
-    asked = ["Can I talk to billing please", "No, sales please"]
+    asked = ["Can I talk to billing please", "Please connect me to sales"]
     assert Engine._transfer_recovery_destination(complaint, reply, BILLING, TOOLS, PREVIOUS, asked) == "sales"
 
 
