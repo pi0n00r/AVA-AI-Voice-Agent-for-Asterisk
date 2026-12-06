@@ -1,6 +1,7 @@
 # Agent CLI Tools Guide
 
-Operator reference for the `agent` command for Asterisk AI Voice Agent v7.7.6.
+Operator reference for the `agent` command for the maintained Asterisk AI Voice
+Agent 7.7.x line.
 
 Run commands from the repository root on the Docker Compose host. Global flags are `--verbose` and `--no-color`.
 
@@ -184,7 +185,7 @@ Apply an update:
 
 ```bash
 agent update
-agent update --ref v7.7.6   # Only after this tag/artifacts are published
+agent update --ref v7.7.7   # Only after this tag/artifacts are published
 agent update --checkout --ref main
 agent update --rebuild auto
 agent update --rebuild none

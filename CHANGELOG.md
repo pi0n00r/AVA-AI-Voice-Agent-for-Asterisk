@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional `docker-compose.llama-moe.yml` overlay for running a large Mixture-of-Experts LLM (for example Qwen3-30B-A3B) on a small GPU with the official llama.cpp server: attention on the GPU, expert weights in system RAM (`--n-cpu-moe`), used as an OpenAI-compatible LLM in a modular pipeline. See the [upstream v7.7.7 local-only guide](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/blob/v7.7.7/docs/LOCAL_ONLY_SETUP.md#optional-large-moe-models-on-a-small-gpu). Nothing changes unless the overlay is used.
+- Opt-in `tools.message_recovery` for modular pipelines using the OpenAI-compatible LLM adapter (default off; `tool` names the Agent's message tool). When the caller asked to leave a message and a completed reply says it was saved or will be passed on but the LLM never called that tool, the engine makes one forced request for it in the background and, if the answer is exactly one well-formed call, runs the tool with no follow-up reply. It runs at most once per call, never delays the turn, skips a message saved meanwhile, keeps trying after the caller hangs up (best effort), and has the agent tell the caller when the message could not be saved. A `success` result whose text is `{"ok": false, ...}` does not count as an earlier success.
+- Opt-in `tools.keypad_input` for modular pipelines: when the caller finishes typing on the keypad (`#`, or a pause of `pause_sec`, default 3 s), the engine queues a caller turn saying so, so the agent can continue after asking for keypad entry instead of waiting for speech. The note never contains the digits. Off by default; full-agent providers are unchanged. See [Tool Calling Guide](docs/TOOL_CALLING_GUIDE.md#optional-keypad-turn-for-modular-pipelines).
+- MCP servers can opt in to `speak_field` (for example `speak_field: speak`): when a successful tool result carries that field as text, a modular pipeline says it to the caller word for word and skips the follow-up LLM request, which saves a model round trip for servers that already write the caller-facing sentence. Results without the field are unchanged; off by default. See [MCP integration](docs/MCP_INTEGRATION.md#speaking-a-tools-own-words).
+- Opt-in `prefill_prompt` for the modular `openai_llm` adapter (`pipelines.<name>.options.llm.prefill_prompt: true`): when a call opens, a 1-token request with the call's system prompt and tools loads them into a self-hosted server's prompt cache while the greeting plays, and the first real request waits for it (at most 12 s). On a CPU-offloaded local model this took the first reply from about 7 s to under 0.5 s. Off by default. See [Configuration Reference](docs/Configuration-Reference.md#optional-prompt-prefill-for-self-hosted-servers).
+- MCP servers can opt in to the engine's own view of the call with `send_call_context: true`: call id, caller ID, called number, Agent and the caller's transcript so far travel with each `tools/call` as request metadata (`_meta["ava/call"]`), never as LLM-written arguments, so a server can keep per-call state and check what the caller actually said. Off by default; stdio and Streamable HTTP. See [MCP integration](docs/MCP_INTEGRATION.md#call-context-for-mcp-servers-opt-in).
+- Local AI Server: optional `FASTER_WHISPER_INITIAL_PROMPT` and `FASTER_WHISPER_HOTWORDS` pass vocabulary hints (staff names, product terms) to every Faster-Whisper transcription, so names that callers ask for are recognized more reliably. Unset by default; behavior is unchanged without them.
+- Admin UI **Audio Profiles → Edit Profile** offers A-law for the provider input and output encodings and for the transport output encoding, for trunks that use G.711 A-law (common outside North America and Japan). The engine already accepted `alaw` in profiles; like μ-law it is fixed at 8 kHz, and config validation still rejects a profile that pairs it with another rate.
+
+### Changed
+
+- Structured transfer recovery (`tools.transfer.structured_recovery`) matches a destination by optional per-destination `aliases` and by a one-word name that speech recognition split in two ("Jor dan"), treats a renewed attempt ("Let me try again to connect you to sales") as a commitment, and lets a caller's complaint that the transfer hasn't happened ("You still haven't put me through") stand in for the request when the previous reply already committed to the same destination. Off unless structured recovery is enabled; eligibility is otherwise unchanged.
+- Local AI Server: Kokoro synthesizes one short phrase right after it loads, so the first caller's greeting no longer pays the one-off CUDA kernel and voice-loading cost (about 2 s on a small GPU). A failed warm-up is logged and does not affect startup.
+- The structured transfer recovery request now carries the turn's own tools (still forcing `blind_transfer` with `tool_choice`) instead of offering only `blind_transfer`. The prompt prefix then matches the turn that was just answered, so a self-hosted OpenAI-compatible server such as llama.cpp reuses its prompt cache rather than re-reading the whole conversation, which could take several seconds on a CPU-offloaded model and leave the result stale. Acceptance is unchanged: exactly one `blind_transfer` call to the same destination.
+
+### Fixed
+
+- MCP `speak_field`: a JSON text block that sits beside a plain-text block is now read on its own, and a deeply nested text block no longer makes a successful tool call raise.
+- Admin UI **MCP**: saving a server keeps the settings the form doesn't show (`speak_field`, `share_error_text`, `send_call_context`, `url`, `headers`) instead of dropping them.
+- `tools.keypad_input`: each key the caller presses now counts as caller activity for the no-input watchdog, so a caller typing slowly is not timed out before they finish.
+- `tools.message_recovery`: the `max_tokens` cap now also overrides a pipeline `max_completion_tokens`; "I'll save a seat" no longer counts as a message claim; a caller who withdraws the request ("Actually, never mind") or reports someone else's ("Sam asked me to leave a message") no longer triggers a save; a "not saved" note is dropped if the message was saved before the agent reads it; and recovery saves nothing and says nothing once the call has moved to another conversation. Saving after a hangup is documented as best effort.
+
+## [7.7.7] - 2026-12-05
+
+7.7.7 is the last 7.x release and replaces 7.7.6 as the stepping stone to AVA 8.0.
+It fixes the defects found while taking a FreePBX 17 server through the 7.7.5 →
+7.7.6 first hop (#942, #943, #944, #945, #946, #947, merged on `release/7.7` as
+#941, #950, #951, #952), changes the Deepgram Voice Agent default Think model so
+function tools work out of the box (#953), bumps one development-only
+dependency (#954), and carries three fixes from Abhishek Sharma: `agent setup`
+keeps untouched `.env` values intact (#957, reported privately), applies the
+chosen audio transport and AudioSocket port (#956), and Call History transcript
+search finds non-English text (#955, merged as #958). There is no data migration
+and no new service; the Compose layout is unchanged. See the
+[upgrade and migration notes](docs/MIGRATION.md#v776-to-v777) and the
+[validation matrix](docs/baselines/golden/v7.7.7-validation-matrix.md).
+
+### Changed
+
+- Deepgram Voice Agent: the default `think_model` is now `gpt-4o-mini` instead of `gpt-5.6-luna`, which failed on calls that use function tools (the upstream chat-completions endpoint rejects `reasoning_effort` together with `tools`). Existing configs that set `think_model` explicitly are unchanged; `gpt-5.6-luna` stays selectable.
+- Storage-capacity refusals and the troubleshooting, Prepare for 8.0 and installation guides no longer suggest relocating the containerd store, which the storage probe refuses. They now tell operators to grow the filesystem that holds `/var/lib` (the `/var` volume on FreePBX 17) and include a numbered online procedure (#945).
+
+### Fixed
+
+- Updates page no longer crashes after a storage check that reports no warnings; the update preview now renders the capacity table and Prepare for 8.0 stays reachable. `agent update --plan --plan-json` also emits `resource_preflight.warnings` as `[]` instead of omitting the key, so the preview shape is explicit on clean hosts (#941).
+- `agent update --ref vX.Y.Z` now resolves annotated release tags to the commit they point at before the storage preflight and the final summary, so the 7.x-to-7.7.6 first-hop exemption applies on containerd-image-store hosts and "Updated: a -> b" names the checked-out commit instead of the tag object. (#943)
+- `agent update` removes `.agent/updates/update.lock` when the run completes or fails, instead of leaving a file that names the finished process; a crashed run still leaves the lock for stale-lock reconciliation. (#946)
+- Prepare for 8.0 no longer leaves Agents and settings, active calls and backup at "Not observed" on slower or busy hosts, or at "Not checked (input changed)" when a run does finish. The observation child now has an 8 s budget instead of 2 s, the engine listener check parses each configuration file once with the C loader instead of three times, a read-only SQLite open as root that only re-owns `agents.db-wal` is no longer treated as a changed input, and an incomplete child logs a bounded tail of its stderr at WARNING so the cause is visible. `agent prepare-8` shares the SQLite fix. (#947)
+- The update-preflight probe accepts any 7.7.x target from 7.7.6 on as the stepping-stone hop from 7.x, so the first hop to 7.7.7 on hosts with the containerd image store gets the same unverified-capacity warning as 7.7.6 instead of a refusal (#943).
+- The "External containerd capacity is not verified" refusal now says to fetch `probe.py` from the target release ref before running it, since a 7.7.5 checkout does not contain it, and the upgrade guide has a numbered fetch-and-run block for the first hop (#944).
+- The Admin UI's update-ownership recovery template and the matching first-hop block in the 7.7.6 upgrade guide accept any 7.7.6-or-later 7.7.x release or RC tag (and pin a selected `v7.7.7`), instead of refusing every tag but `v7.7.6`.
+- `agent setup` now applies the audio transport and AudioSocket port you pick. It wrote them only to `.env`, while the engine reads YAML first. Setup now shows the values from YAML and saves a changed choice to `config/ai-agent.local.yaml`. (#956)
+- Call History transcript search finds non-English text and phrases containing quotes, and no longer matches stored field names such as `role` or `content`. Existing records need no migration. (#955, merged as #958)
+
+### Security
+
+- Admin UI frontend: bumped the development-only `cross-spawn` dependency from 7.0.6 to 7.1.2 in `package-lock.json` to resolve three Dependabot alerts. Development-time only; the shipped Admin UI image contains no copy of it.
+- `agent setup` no longer rewrites `.env` values it did not change, so quoted passwords such as `"correct horse #7"` or `'pa$word-x'` keep their quotes and read back unchanged in Docker Compose and the engine. A changed value now goes to the last active `KEY=` line (a commented `#KEY=` template line is used only when there is no active one), values with spaces, `#`, quotes, `$`, backticks or backslashes are quoted so both parsers read them back, and the few forms that cannot be quoted safely are refused with a message instead of being saved. Reported privately with a patch and tests by Abhishek Sharma (GitHub abhisheksharma001). Lines an earlier setup run already rewrote are not repaired; check them by hand.
+
 ## [7.7.6] - 2026-12-05
 
 Align the maintained fork with upstream 7.7.6 while retaining its deployment,
