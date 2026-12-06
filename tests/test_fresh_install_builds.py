@@ -371,6 +371,20 @@ def test_upsert_env_preserves_encoded_password_bytes(tmp_path):
     assert (tmp_path / ".env.bak").read_text() == before
 
 
+def test_decode_env_value_reverses_wizard_quoting_without_escape_expansion(tmp_path):
+    source = (ROOT / "install.sh").read_text().rsplit('\nmain "$@"', 1)[0]
+    (tmp_path / "install-functions.sh").write_text(source)
+    encoded = r'"synthetic\\path \"q\" & pipe|value\\n"'
+    result = subprocess.run(
+        ["bash", "-c", 'source ./install-functions.sh; decode_env_value "$TEST_ENV_VALUE"'],
+        cwd=tmp_path,
+        env=dict(os.environ, TEST_ENV_VALUE=encoded),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == 'synthetic\\path "q" & pipe|value\\n'
+
 @pytest.mark.parametrize("standalone,explicit", [(False, False), (True, False), (False, True), (False, "shell")])
 @pytest.mark.parametrize("failure", ["none", "entitlement", "unrelated"])
 def test_ui_guide_recovery_blocks_work_in_fresh_shells(tmp_path, standalone, explicit, failure):

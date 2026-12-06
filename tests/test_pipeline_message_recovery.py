@@ -100,6 +100,7 @@ def test_claims(reply):
         "Sorry, I couldn't save that message.",
         "Jordan isn't available right now.",
         "I'll save a seat for you on Saturday.",  # a booking promise, not the message
+        "I've got your account open.",
     ],
 )
 def test_not_claims(reply):
@@ -251,6 +252,24 @@ async def test_caller_controlled_deposit_is_not_recovered_without_readback():
     assert task is None
     assert llm.requests == []
 
+
+@pytest.mark.asyncio
+async def test_a_different_message_is_not_coalesced_with_a_completed_claim():
+    session = _session()
+    engine = _engine(session)
+    context = SimpleNamespace(expected_session=session)
+    second = {**ARGS, "message": "Call me back about Sunday."}
+
+    first_result = await engine._execute_pipeline_tool_with_wait_ambience(
+        "c1", engine.tool, ARGS, context
+    )
+    second_result = await engine._execute_pipeline_tool_with_wait_ambience(
+        "c1", engine.tool, second, context
+    )
+
+    assert first_result["status"] == "success"
+    assert second_result["status"] == "success"
+    assert engine.tool.calls == [ARGS, second]
 
 @pytest.mark.asyncio
 async def test_nothing_when_disabled_not_allowed_not_a_claim_or_not_finished():

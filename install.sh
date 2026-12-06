@@ -493,6 +493,25 @@ upsert_env() {
     fi
 }
 
+decode_env_value() {
+    local VALUE="$1"
+    local FIRST="${VALUE:0:1}"
+    local LAST="${VALUE: -1}"
+    if [ "${#VALUE}" -ge 2 ] && [ "$FIRST" = '"' ] && [ "$LAST" = '"' ]; then
+        VALUE="${VALUE:1:${#VALUE}-2}"
+        # Reverse quoteEnvValue's double-quote escaping without interpreting
+        # unrelated backslash sequences such as \n or \t.
+        printf '%s' "$VALUE" | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g'
+        return
+    fi
+    if [ "${#VALUE}" -ge 2 ] && [ "$FIRST" = "'" ] && [ "$LAST" = "'" ]; then
+        VALUE="${VALUE:1:${#VALUE}-2}"
+        printf '%s' "$VALUE" | sed "s/\\\\'/'/g"
+        return
+    fi
+    printf '%s' "$VALUE"
+}
+
 ensure_docker_sock_env() {
     # Admin UI container management requires a Docker API socket mounted at /var/run/docker.sock
     # inside the admin_ui container. docker-compose.yml mounts:
@@ -923,7 +942,7 @@ configure_env() {
     fi
 
     # Prefill from existing .env if present
-    local ASTERISK_HOST_DEFAULT="" ASTERISK_ARI_USERNAME_DEFAULT="" ASTERISK_ARI_PASSWORD_DEFAULT=""
+    local ASTERISK_HOST_DEFAULT="" ASTERISK_ARI_USERNAME_DEFAULT="" ASTERISK_ARI_PASSWORD_DEFAULT="" ASTERISK_ARI_PASSWORD_ENV=""
     local ASTERISK_ARI_PORT_DEFAULT="" ASTERISK_ARI_SCHEME_DEFAULT="" ASTERISK_ARI_SSL_VERIFY_DEFAULT=""
     # API key defaults need to be GLOBAL so prompt_required_api_keys() can access them
     OPENAI_API_KEY_DEFAULT=""
@@ -962,8 +981,10 @@ configure_env() {
     echo
     if [ -n "$ASTERISK_ARI_PASSWORD_INPUT" ]; then
         ASTERISK_ARI_PASSWORD="$ASTERISK_ARI_PASSWORD_INPUT"
+        ASTERISK_ARI_PASSWORD_ENV="$ASTERISK_ARI_PASSWORD_INPUT"
     else
-        ASTERISK_ARI_PASSWORD="$ASTERISK_ARI_PASSWORD_DEFAULT"
+        ASTERISK_ARI_PASSWORD_ENV="$ASTERISK_ARI_PASSWORD_DEFAULT"
+        ASTERISK_ARI_PASSWORD="$(decode_env_value "$ASTERISK_ARI_PASSWORD_DEFAULT")"
     fi
 
     read -p "Enter ARI Port [${ASTERISK_ARI_PORT_DEFAULT}]: " ASTERISK_ARI_PORT_INPUT
@@ -999,7 +1020,7 @@ configure_env() {
     upsert_env ASTERISK_ARI_SCHEME "$ASTERISK_ARI_SCHEME"
     upsert_env ASTERISK_ARI_SSL_VERIFY "$ASTERISK_ARI_SSL_VERIFY"
     upsert_env ASTERISK_ARI_USERNAME "$ASTERISK_ARI_USERNAME"
-    upsert_env ASTERISK_ARI_PASSWORD "$ASTERISK_ARI_PASSWORD"
+    upsert_env ASTERISK_ARI_PASSWORD "$ASTERISK_ARI_PASSWORD_ENV"
     # API keys are now set by prompt_required_api_keys() after provider selection
 
     # Greeting and AI Role prompts (idempotent; prefill from .env if present)

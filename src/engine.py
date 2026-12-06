@@ -10218,18 +10218,21 @@ class Engine:
         call_id: str,
         tool_name: str,
         source: str,
+        conversation_id: str = "",
+        parameters: Optional[Dict[str, Any]] = None,
     ) -> tuple[Dict[str, Any], bool]:
         claims = getattr(self, "_pipeline_message_delivery_claims", None)
         if claims is None:
             claims = {}
             self._pipeline_message_delivery_claims = claims
-        key = (call_id, tool_name)
+        key = (call_id, conversation_id, tool_name)
         existing = claims.get(key)
         if existing is not None:
             return existing, False
         claim = {
             "key": key,
             "source": source,
+            "parameters": copy.deepcopy(parameters),
             "future": asyncio.get_running_loop().create_future(),
         }
         claims[key] = claim
@@ -10266,9 +10269,11 @@ class Engine:
     ) -> Dict[str, Any]:
         claim = reservation
         owner = reservation_owner
+        session = getattr(tool_context, "expected_session", None)
+        conversation_id = str(getattr(session, "conversation_id", "") or "")
         if claim is None:
             claim, owner = self._reserve_message_delivery(
-                call_id, tool_name, source
+                call_id, tool_name, source, conversation_id, parameters
             )
 
         while not owner:
@@ -10276,7 +10281,8 @@ class Engine:
             claims = getattr(self, "_pipeline_message_delivery_claims", {})
             if claims.get(claim["key"]) is claim:
                 claims.pop(claim["key"], None)
-            if outcome != "not_started":
+            same_parameters = claim.get("parameters") == parameters
+            if outcome != "not_started" and same_parameters:
                 succeeded = outcome == "success"
                 return {
                     "status": "success" if succeeded else "error",
@@ -10288,9 +10294,10 @@ class Engine:
                     "_message_delivery_coalesced": True,
                 }
             claim, owner = self._reserve_message_delivery(
-                call_id, tool_name, source
+                call_id, tool_name, source, conversation_id, parameters
             )
 
+        claim["parameters"] = copy.deepcopy(parameters)
         try:
             result = await self._execute_pipeline_tool_uncoordinated(
                 call_id, tool, parameters, tool_context
@@ -10763,7 +10770,8 @@ class Engine:
     # "I'll let Alex know", "I'll pass that on") ...
     _MESSAGE_CLAIM_RE = re.compile(
         r"\b(?:message (?:has been |is )?(?:saved|noted|taken|recorded)"
-        r"|(?:i've|i have) (?:saved|noted|taken|recorded|got)"
+        r"|(?:i've|i have) (?:(?:saved|noted|taken|recorded)(?: (?:it|that|this|(?:your|the) message))?"
+        r"|got (?:it|that|this|(?:your|the) message))"
         r"|(?:i'll|i will|i'm going to) (?:(?:save|note) (?:it|that|this|(?:your|the) message)|pass (?:it|that|this|on|your|the)"
         r"|let \w+ know"
         r"|make sure \w+ (?:knows|gets|hears)))\b",
@@ -10904,7 +10912,10 @@ class Engine:
         options["max_tokens"] = options["max_completion_tokens"] = cap
         logger.warning("Reply claimed a saved message without a tool call; requesting it", call_id=call_id, tool=tool_name)
         reservation, reservation_owner = self._reserve_message_delivery(
-            call_id, tool_name, "recovery"
+            call_id,
+            tool_name,
+            "recovery",
+            str(getattr(session, "conversation_id", "") or ""),
         )
         # Not cancelled with the call: a caller who hangs up right after "it's saved" still gets the message saved.
         task = self._fire_and_forget(
