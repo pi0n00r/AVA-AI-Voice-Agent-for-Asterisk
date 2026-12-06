@@ -1,5 +1,6 @@
 """Offline regressions for the campaign checkbox through AMD completion."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -48,6 +49,61 @@ def _make_engine(store, meta):
         return True
     engine.ari_client.play_media_on_channel_with_id = AsyncMock(side_effect=finish_owned_playback)
     return engine
+
+
+@pytest.mark.asyncio
+async def test_signed_http_media_uri_is_preserved_for_consent_and_voicemail():
+    uri = (
+        "sound:https://ava.example.invalid/api/pbx-media/prompt.ulaw"
+        "?signature=" + "a" * 64
+    )
+    meta = {
+        "attempt_id": "attempt",
+        "campaign_id": "campaign",
+        "lead_id": "lead",
+        "context": "default",
+    }
+    store = SimpleNamespace(
+        **{
+            name: AsyncMock()
+            for name in [
+                "set_attempt_channel",
+                "set_lead_state",
+                "set_attempt_gate_result",
+                "finish_attempt",
+            ]
+        }
+    )
+    engine = _make_engine(store, meta)
+    campaign = {
+        "id": "campaign",
+        "voicemail_drop_enabled": 0,
+        "consent_enabled": 1,
+        "consent_media_uri": uri,
+        "consent_timeout_seconds": 5,
+        "amd_options": {},
+    }
+
+    await engine._outbound_originate_attempt(
+        campaign,
+        {"id": "lead", "phone_number": "1001"},
+        "attempt",
+    )
+
+    channel_vars = engine.ari_client.originate_channel.await_args.kwargs["channel_vars"]
+    assert channel_vars["AAVA_CONSENT_PLAYBACK"] == uri.removeprefix("sound:")
+    assert await engine._play_outbound_voicemail("answered", uri) is True
+    assert engine.ari_client.play_media_on_channel_with_id.await_args.args[1] == uri
+
+
+def test_shipped_consent_dialplan_passes_complete_playback_variable_to_read():
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "admin_ui/frontend/src/pages/CallSchedulingPage.tsx"
+    ).read_text()
+
+    assert "Read(AAVA_CONSENT_DTMF,${AAVA_CONSENT_PLAYBACK},1)" in source
+    assert "playback=${AAVA_CONSENT_PLAYBACK}" not in source
 
 
 @pytest.mark.asyncio

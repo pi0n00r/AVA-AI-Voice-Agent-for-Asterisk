@@ -185,7 +185,7 @@ const buildDialplanSnippet = (opts: {
         ' ; HUMAN path: optional consent gate (DTMF 1 accept / 2 deny)',
         ' same => n(human),GotoIf($["${AAVA_CONSENT_ENABLED}" = "1"]?consent:human_done)',
         ' same => n(consent),Set(TIMEOUT(response)=${IF($["${AAVA_CONSENT_TIMEOUT}"=""]?5:${AAVA_CONSENT_TIMEOUT})})',
-        ' same => n,NoOp(AAVA CONSENT enabled=${AAVA_CONSENT_ENABLED} timeout=${AAVA_CONSENT_TIMEOUT} playback=${AAVA_CONSENT_PLAYBACK})',
+        ' same => n,NoOp(AAVA CONSENT enabled=${AAVA_CONSENT_ENABLED} timeout=${AAVA_CONSENT_TIMEOUT})',
         ' ; IMPORTANT: Use Read() with a prompt so DTMF is captured while the consent message plays.',
         ' ; If we Playback() then Read(), DTMF pressed during Playback is consumed and Read() times out.',
         ' same => n,Read(AAVA_CONSENT_DTMF,${AAVA_CONSENT_PLAYBACK},1)',

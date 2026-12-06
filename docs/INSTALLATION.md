@@ -567,6 +567,57 @@ If you use **external/shared storage** for media (common on FreePBX), you may ha
 sudo ./preflight.sh --apply-fixes
 ```
 
+#### Outbound prompts when Asterisk is on another host
+
+Admin uploads are not automatically copied to a separate Asterisk server. Select
+one delivery contract before using outbound consent or voicemail prompts:
+
+1. `AAVA_REMOTE_MEDIA_MODE=local`: use this only when PBX and Ava share one host
+   but ARI is addressed through a non-loopback interface. Ordinary loopback installs
+   may leave the setting unset.
+2. `AAVA_REMOTE_MEDIA_MODE=shared`: mount Ava's `asterisk_media/ai-generated`
+   directory at the PBX's `/var/lib/asterisk/sounds/ai-generated`. Campaign start
+   plays the exact selected URI on an empty ARI holding bridge and waits for it to
+   finish. For `sound:ai-generated/` prompts it also requires the local Ava file.
+   If a prompt is missing, check Ava's mount and file permissions, then confirm the
+   `ai-generated/<basename>` sound ID plays on the PBX.
+3. `AAVA_REMOTE_MEDIA_MODE=http`: load `res_http_media_cache` on Asterisk, set
+   `AAVA_PBX_MEDIA_BASE_URL` to the Ava URL the PBX can reach (including
+   `/api/pbx-media`), and set a random `AAVA_PBX_MEDIA_SIGNING_KEY` of at least
+   32 characters. Ava returns a per-file signed URI; the signing key is never sent.
+
+Before rotating `AAVA_PBX_MEDIA_SIGNING_KEY`, stop affected campaigns and let
+active calls finish. After changing `AAVA_REMOTE_MEDIA_MODE` in either direction,
+changing `AAVA_PBX_MEDIA_BASE_URL`, or rotating the key, reselect or reupload
+every enabled consent and voicemail prompt in every campaign, save the resulting
+URI, and run Start again. These media settings are read from the project `.env`
+for each Admin operation, so the change takes effect without recreating the Admin
+container. Restarting the containers does not rewrite saved campaign URIs; do not
+recreate from an older `.env` after saving newly signed URIs.
+
+PBX ARI host, port, scheme and credential changes take effect from the container
+startup environment. Recreate the Admin UI and Engine together after changing
+them; Campaign Start intentionally probes the same startup snapshot used by the
+running Engine rather than following an un-applied `.env` edit.
+
+For remote shared and HTTP modes, campaign start creates empty ARI holding bridges,
+waits for Asterisk to finish each enabled prompt, and removes the playbacks and bridges
+before dialing. Checks run concurrently under one 50-second deadline and reserve
+cleanup time. HTTP checks use a separate short-lived probe signature rather than the
+campaign's reusable media signature. The 20-second prompt playback budget leaves ten seconds of the Engine's
+30-second confirmation window for fetch and playback setup; a successful Start checks
+the route but cannot guarantee that a later network fetch will complete in the same
+time. Keep a 60-second-or-longer proxy request path. This qualifies the selected media
+route without originating a call.
+
+Keep the media endpoint on a trusted LAN/VPN or behind TLS. A remote campaign is
+refused when its prompt cannot be resolved through the selected contract. If a
+reverse proxy fronts this endpoint, redact the `signature` query parameter from
+its access logs; Ava applies the same redaction to its Uvicorn access log. Asterisk
+22 can include a failed media URI in warning output, so restrict PBX log access and
+redact the `signature` query parameter before forwarding, exporting, or sharing
+those logs.
+
 Tip: `--persist-media-mount` is available as a troubleshooting/verification helper when bind-mount mode is used:
 
 ```bash
