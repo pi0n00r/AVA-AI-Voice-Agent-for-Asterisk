@@ -60,8 +60,6 @@ type RecordingRow = {
     media_uri: string;
     filename: string;
     size_bytes?: number;
-    delivery_ready?: boolean;
-    delivery_error?: string;
 };
 
 type AudioPreviewState = {
@@ -187,7 +185,7 @@ const buildDialplanSnippet = (opts: {
         ' ; HUMAN path: optional consent gate (DTMF 1 accept / 2 deny)',
         ' same => n(human),GotoIf($["${AAVA_CONSENT_ENABLED}" = "1"]?consent:human_done)',
         ' same => n(consent),Set(TIMEOUT(response)=${IF($["${AAVA_CONSENT_TIMEOUT}"=""]?5:${AAVA_CONSENT_TIMEOUT})})',
-        ' same => n,NoOp(AAVA CONSENT enabled=${AAVA_CONSENT_ENABLED} timeout=${AAVA_CONSENT_TIMEOUT})',
+        ' same => n,NoOp(AAVA CONSENT enabled=${AAVA_CONSENT_ENABLED} timeout=${AAVA_CONSENT_TIMEOUT} playback=${AAVA_CONSENT_PLAYBACK})',
         ' ; IMPORTANT: Use Read() with a prompt so DTMF is captured while the consent message plays.',
         ' ; If we Playback() then Read(), DTMF pressed during Playback is consumed and Read() times out.',
         ' same => n,Read(AAVA_CONSENT_DTMF,${AAVA_CONSENT_PLAYBACK},1)',
@@ -453,7 +451,7 @@ const CallSchedulingPage = () => {
         if (selectedVoicemailEnabled && !(selectedCampaign.voicemail_drop_media_uri || '').trim()) missing.push('Voicemail recording missing');
         if (selectedConsentEnabled && !(((selectedCampaign as any).consent_media_uri || '') as string).trim()) missing.push('Consent recording missing');
         if (stats) {
-            const pending = (stats.lead_states?.pending || 0) + (stats.lead_states?.leased || 0);
+            const pending = stats.lead_states?.pending || 0;
             const canceled = stats.lead_states?.canceled || 0;
             if (pending <= 0) missing.push(`No pending leads${canceled ? ` (canceled: ${canceled})` : ''}`);
         }
@@ -949,7 +947,7 @@ const CallSchedulingPage = () => {
 
     // Unused media upload/preview functions removed
 
-    const previewRecordingByUri = async (mediaUri: string, kind: 'consent' | 'voicemail') => {
+    const previewRecordingByUri = async (mediaUri: string) => {
         const uri = (mediaUri || '').trim();
         if (!uri) return;
 
@@ -993,14 +991,8 @@ const CallSchedulingPage = () => {
         }
 
         try {
-            const field = kind === 'consent' ? 'consent_media_uri' : 'voicemail_drop_media_uri';
-            const saved = campaignModalMode === 'edit' && selectedCampaign
-                && uri === String((selectedCampaign as any)[field] || '').trim();
-            const endpoint = saved
-                ? `/api/outbound/campaigns/${encodeURIComponent(selectedCampaign!.id)}/${kind}/preview.wav`
-                : '/api/outbound/recordings/preview.wav';
-            const res = await axios.get(endpoint, {
-                params: saved ? { expected_media_uri: uri } : { media_uri: uri },
+            const res = await axios.get('/api/outbound/recordings/preview.wav', {
+                params: { media_uri: uri },
                 responseType: 'blob'
             });
             const url = URL.createObjectURL(res.data);
@@ -1470,10 +1462,10 @@ const CallSchedulingPage = () => {
                                     {selectedCampaign.status !== 'running' ? (
                                         <button
                                             className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-sm"
-                                            disabled={!stats || ((stats.lead_states?.pending || 0) + (stats.lead_states?.leased || 0)) <= 0}
+                                            disabled={!stats || (stats.lead_states?.pending || 0) <= 0}
                                             title={
-                                                !stats ? 'Campaign statistics are not available yet.' : ((stats.lead_states?.pending || 0) + (stats.lead_states?.leased || 0)) <= 0
-                                                    ? 'No pending or leased leads. Recycle/uncancel leads first.'
+                                                !stats ? 'Campaign statistics are not available yet.' : (stats.lead_states?.pending || 0) <= 0
+                                                    ? 'No pending leads to dial. Recycle/uncancel leads first.'
                                                     : ''
                                             }
                                             onClick={() => setStatus(selectedCampaign.id, 'running')}
@@ -2275,8 +2267,8 @@ const CallSchedulingPage = () => {
                                                             <option value={currentUri}>{currentUri}</option>
                                                         )}
                                                         {recordingsLibrary.map(r => (
-                                                            <option key={r.media_uri} value={r.media_uri} disabled={r.delivery_ready === false}>
-                                                                {r.filename}{r.delivery_ready === false ? ` — ${r.delivery_error || 'Delivery unavailable'}` : ''}
+                                                            <option key={r.media_uri} value={r.media_uri}>
+                                                                {r.filename}
                                                             </option>
                                                         ))}
                                                     </select>
@@ -2324,7 +2316,7 @@ const CallSchedulingPage = () => {
                                                 disabled={!modalConsentEnabled || !String((campaignModalMode === 'create' ? (createForm as any).consent_media_uri : (editForm as any).consent_media_uri) || '').trim()}
                                                 onClick={() => {
                                                     const uri = String((campaignModalMode === 'create' ? (createForm as any).consent_media_uri : (editForm as any).consent_media_uri) || '').trim();
-                                                    if (uri) previewRecordingByUri(uri, 'consent');
+                                                    if (uri) previewRecordingByUri(uri);
                                                 }}
                                             >
                                                 {(() => {
@@ -2394,8 +2386,8 @@ const CallSchedulingPage = () => {
                                                             <option value={currentUri}>{currentUri}</option>
                                                         )}
                                                         {recordingsLibrary.map(r => (
-                                                            <option key={r.media_uri} value={r.media_uri} disabled={r.delivery_ready === false}>
-                                                                {r.filename}{r.delivery_ready === false ? ` — ${r.delivery_error || 'Delivery unavailable'}` : ''}
+                                                            <option key={r.media_uri} value={r.media_uri}>
+                                                                {r.filename}
                                                             </option>
                                                         ))}
                                                     </select>
@@ -2443,7 +2435,7 @@ const CallSchedulingPage = () => {
                                                 disabled={!modalVoicemailEnabled || !String((campaignModalMode === 'create' ? (createForm as any).voicemail_drop_media_uri : (editForm as any).voicemail_drop_media_uri) || '').trim()}
                                                 onClick={() => {
                                                     const uri = String((campaignModalMode === 'create' ? (createForm as any).voicemail_drop_media_uri : (editForm as any).voicemail_drop_media_uri) || '').trim();
-                                                    if (uri) previewRecordingByUri(uri, 'voicemail');
+                                                    if (uri) previewRecordingByUri(uri);
                                                 }}
                                             >
                                                 {(() => {

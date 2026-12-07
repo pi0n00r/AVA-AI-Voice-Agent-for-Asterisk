@@ -277,6 +277,9 @@ def test_four_component_maintenance_release_passes_same_publication_checks(relea
             path.write_text(path.read_text().replace("7.7.6", "7.7.6.1").replace("2026-11-25", "2026-12-07"))
             if "7.7.6" in path.name:
                 path.rename(path.with_name(path.name.replace("7.7.6", "7.7.6.1")))
+    # Maintenance errata do not update the inherited 8.x migration contract.
+    preparation = checker.ROOT / "docs/PREPARE_FOR_8.md"
+    preparation.write_text(preparation.read_text().replace("7.7.6.1", "7.7.6"))
     notes = checker.ROOT / "docs/releases/v7.7.6.1.md"
     text = re.sub(r"^- Release date: .*", "- Release date: 2026-12-07", notes.read_text(), flags=re.MULTILINE)
     notes.write_text(text)

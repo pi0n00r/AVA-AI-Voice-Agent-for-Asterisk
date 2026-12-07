@@ -9,26 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [7.7.6.1] - 2026-12-07
 
-Interim maintained-fork errata release based on exact fleet v7.7.6
-(ac59ca088cacd76d71291bf9bec6827c104f913f). Seven fleet fixes are restored
-as separate commits, followed by the review corrections described below.
-No upstream v7.7.7 commit or post-tag AVA 8 feature is included. The fourth
-version component follows the fleet's existing maintenance-release convention.
-
-Source tests do not establish deployed call acceptance. See the
-[release notes](docs/releases/v7.7.6.1.md) and
-[validation matrix](docs/baselines/golden/v7.7.6.1-validation-matrix.md)
-for the remaining PBX and caller-heard gates.
+Small maintained-fork errata release on exact fleet v7.7.6
+(ac59ca088cacd76d71291bf9bec6827c104f913f). No v7.7.7 imports or new 8.x
+readiness/features are included. The previously proposed outbound runtime stack
+was withdrawn at Gary's direction after review found new failure cases.
 
 ### Fixed
 
-- Outbound consent and voicemail media now fail closed when Asterisk runs on a separate host: operators must select shared PBX sounds or the signed HTTP media route, and campaign start completes each enabled prompt on an isolated holding bridge before dialing. HTTP checks freshly fetch a signed route marker, then play the exact immutable saved prompt URI; media playback may use the PBX cache, while uploads refuse recordings that cannot complete inside the bounded Start request. Start also rejects concurrent campaign, pending-lead, delivery-configuration, or prompt-content changes. The final dialing transaction rechecks the calling window and lease ownership after endpoint discovery. Pre-attempt lease recovery occurs inside Admin Start's final transaction, and concurrent schema migrations serialize before observing columns. Probe ownership survives worker failure in a private journal; unresolved remote effects block qualification. Media-reader capacity remains owned through process creation, pipe drainage and reaping, and timeouts return retryable 503. The Admin upload API no longer reports a PBX-local URI for a file written only on the Ava host.
-- Outbound dialer post-answer safety-net channel variable writes now use tri-state ARI status verification (`ARIClient.set_channel_var_result`) with bounded read-back reconciliation and single-retry recovery instead of fire-and-forget `try/except` writes (#614). Required variables (`AAVA_OUTBOUND`, `AAVA_ATTEMPT_ID`, Agent routing `AI_AGENT`/`AI_CONTEXT`, `AAVA_VM_ENABLED`, `AAVA_CONSENT_ENABLED` for both enabled and disabled consent, and `AAVA_CONSENT_TIMEOUT`/`AAVA_CONSENT_PLAYBACK` when consent is enabled — with explicit read-back confirmation on `AAVA_CONSENT_ENABLED="1"`) fail closed without entering AMD or starting an AI session when rejected or unconfirmed; channel disappearance (`404`) aborts fail-closed across all tiers; recoverable metadata (`AAVA_CAMPAIGN_ID`, `AAVA_LEAD_ID`, `AAVA_OUTBOUND_PHONE`) hydrates from SQLite on HUMAN attach. On `outbound_amd` return, the engine now recovers the immutable attempt routing selector and namespace across restarts, failing closed for legacy attempts that lack the namespace, enforces enabled consent fail-closed against `skipped`/empty results, verifies HUMAN routing refresh before attach, and routes `continueInDialplan` rejections and `consent_denied`/`consent_timeout` through idempotent terminal cleanup with hangup retries. The safety-net verification logs omit variable values, phone numbers, and lead names; signed media query strings and playback response bodies are omitted from the ARI media logs.
+- Accept the fleet's four-component maintenance version in the CLI, recovery
+  bundle builder, both recovery identity readers, and release checks.
+- Resolve recovery CLI/artifacts from the maintained fork. Keep the external
+  storage exception limited to a verified forward v7.7.6 maintenance hop.
+- Preserve an operator's existing default consent/voicemail recordings on Admin
+  restart; seed a bundled default only when its destination is absent.
+- Redact consent-playback channel-variable values from structured logs.
 
-- No-dial preparation settlement retries transient SQLite failures without changing its original lease token. Duplicate and delayed call events retain the current setup/session owner; bridge and hangup cleanup retries retain positive acknowledgements and never act on a successor.
-- Probe journals retain locks and positive remote evidence until durable settlement succeeds. Parent-directory durability is retried even when a previous failed attempt left the directory behind. Request cancellation keeps the exact playback observer alive until its bounded cleanup completes.
-- Saved-recording previews reject stale selections before reading audio. Post-answer regression fixtures use the shipped consent argument layout and include an unchanged-media acceptance control.
-- Recovery release discovery uses the maintained repository. The CLI and documentation checks accept four-component fleet errata versions; the storage-proof exception allows only a strictly forward hop to 7.7.6 or its errata, never a downgrade or an unrelated later release.
+The call engine, outbound scheduler/store, remote-media API and deployment
+layout match the v7.7.6 baseline. GPU Kokoro/STT support is retained. This release
+does not qualify production calls or change LKG. See the
+[release notes](docs/releases/v7.7.6.1.md).
 
 ## [7.7.6] - 2026-12-05
 

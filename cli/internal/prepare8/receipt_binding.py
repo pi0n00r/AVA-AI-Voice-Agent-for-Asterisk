@@ -118,7 +118,7 @@ def load_tool_identity(root):
 def _tool(value):
     _keys(value, ("release", "commit", "modules_sha256"))
     _text(value["release"], 64)
-    _require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", value["release"]))
+    _require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.-]+)?", value["release"]))
     _hex(value["commit"], 40)
     _keys(value["modules_sha256"], TOOL_FILES)
     for digest in value["modules_sha256"].values():
