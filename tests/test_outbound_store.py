@@ -1,6 +1,24 @@
 import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def daytime_store_clock(monkeypatch):
+    from src.core import outbound_store
+
+    started = time.monotonic()
+    baseline = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+
+    class DaytimeClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = baseline + timedelta(seconds=time.monotonic() - started)
+            return value.astimezone(tz) if tz is not None else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(outbound_store, "datetime", DaytimeClock)
 
 
 @pytest.mark.asyncio
@@ -45,6 +63,8 @@ async def test_outbound_store_campaign_import_and_leasing(tmp_path, monkeypatch)
     lead_ids = {l["id"] for l in leads_page["leads"]}
     assert len(lead_ids) == 2
 
+    assert await store.lease_pending_leads(campaign_id, limit=1) == []
+    await store.set_campaign_status(campaign_id, "running")
     leased = await store.lease_pending_leads(campaign_id, limit=1, lease_seconds=60)
     assert len(leased) == 1
     lead = leased[0]
@@ -65,6 +85,868 @@ async def test_outbound_store_campaign_import_and_leasing(tmp_path, monkeypatch)
     leased2 = await store.lease_pending_leads(campaign_id, limit=1, lease_seconds=60)
     assert len(leased2) == 1
     assert leased2[0]["id"] != lead["id"]
+
+
+@pytest.mark.asyncio
+async def test_lease_returns_the_generation_selected_inside_its_transaction(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign(
+        {"name": "Lease snapshot", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    await store.set_campaign_status(campaign["id"], "running")
+    original_connection = store._get_connection
+
+    class CommitMutatingConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        def commit(self):
+            self.connection.commit()
+            with sqlite3.connect(db_path) as successor:
+                successor.execute(
+                    "UPDATE outbound_leads SET lease_token='successor-token' "
+                    "WHERE campaign_id=? AND state='leased'",
+                    (campaign["id"],),
+                )
+
+    monkeypatch.setattr(
+        store,
+        "_get_connection",
+        lambda: CommitMutatingConnection(original_connection()),
+    )
+
+    leased = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    with sqlite3.connect(db_path) as conn:
+        persisted_token = conn.execute(
+            "SELECT lease_token FROM outbound_leads WHERE id=?", (leased["id"],)
+        ).fetchone()[0]
+
+    assert leased["lease_token"] != "successor-token"
+    assert persisted_token == "successor-token"
+
+
+@pytest.mark.asyncio
+async def test_running_legacy_signed_media_is_paused_before_scheduler_leasing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv(
+        "AAVA_PBX_MEDIA_BASE_URL", "https://ava.example.invalid/voice"
+    )
+
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    legacy = await store.create_campaign(
+        {
+            "name": "Legacy signed media",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/voice/prompt.ulaw"
+                "?signature=" + "a" * 64
+            ),
+        }
+    )
+    legacy_consent = await store.create_campaign(
+        {
+            "name": "Legacy signed consent",
+            "voicemail_drop_enabled": False,
+            "consent_enabled": True,
+            "consent_media_uri": (
+                "sound:https://ava.example.invalid/voice/consent.ulaw"
+                "?signature=" + "9" * 64
+            ),
+        }
+    )
+    current = await store.create_campaign(
+        {
+            "name": "Content addressed media",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/voice/"
+                + "b" * 64
+                + "/prompt.ulaw?signature="
+                + "c" * 64
+            ),
+        }
+    )
+    rewritten = await store.create_campaign(
+        {
+            "name": "Separate same-origin media service",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/api/pbx-media/prompt.ulaw"
+                "?signature=" + "d" * 64
+            ),
+        }
+    )
+    third_party = await store.create_campaign(
+        {
+            "name": "Third-party signed media",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://media.example.invalid/api/pbx-media/prompt.ulaw"
+                "?signature=" + "e" * 64
+            ),
+        }
+    )
+    same_origin_lookalike = await store.create_campaign(
+        {
+            "name": "Same-origin external filename",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/api/pbx-media/"
+                "greeting%20one.ulaw?signature=" + "f" * 64
+            ),
+        }
+    )
+    await store.import_leads_csv(legacy["id"], b"phone_number\n1001\n")
+    await store.import_leads_csv(
+        legacy_consent["id"], b"phone_number\n1002\n"
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='Running' "
+            "WHERE id IN (?, ?, ?)",
+            (legacy["id"], legacy_consent["id"], current["id"]),
+        )
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' "
+            "WHERE id IN (?, ?, ?)",
+            (
+                rewritten["id"],
+                third_party["id"],
+                same_origin_lookalike["id"],
+            ),
+        )
+
+    running = await store.list_running_campaigns()
+
+    assert [campaign["id"] for campaign in running] == [
+        same_origin_lookalike["id"],
+        third_party["id"],
+        current["id"],
+    ]
+    assert (await store.get_campaign(legacy["id"]))["status"] == "paused"
+    assert (
+        await store.get_campaign(legacy_consent["id"])
+    )["status"] == "paused"
+    assert (await store.get_campaign(rewritten["id"]))["status"] == "paused"
+    leads = await store.list_leads(legacy["id"])
+    assert [(lead["state"], lead["phone_number"]) for lead in leads["leads"]] == [
+        ("pending", "1001")
+    ]
+    assert [campaign["id"] for campaign in await store.list_running_campaigns()] == [
+        same_origin_lookalike["id"],
+        third_party["id"],
+        current["id"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_poll_rereads_before_pausing_a_repaired_campaign(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv(
+        "AAVA_PBX_MEDIA_BASE_URL", "https://ava.example.invalid/voice"
+    )
+    import src.core.outbound_store as outbound_store
+
+    db_path = str(tmp_path / "call_history.db")
+    store = outbound_store.OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign(
+        {
+            "name": "Repair during poll",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/voice/prompt.ulaw?signature="
+                + "a" * 64
+            ),
+        }
+    )
+    current_uri = (
+        "sound:https://ava.example.invalid/voice/"
+        + "b" * 64
+        + "/prompt.ulaw?signature="
+        + "c" * 64
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
+
+    classify = outbound_store._campaign_uses_legacy_ava_http_media
+    first_classification = True
+
+    def repair_before_write_lock(row):
+        nonlocal first_classification
+        if first_classification:
+            first_classification = False
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE outbound_campaigns SET voicemail_drop_media_uri=?, "
+                    "status='running' WHERE id=?",
+                    (current_uri, campaign["id"]),
+                )
+            return True
+        return classify(row)
+
+    monkeypatch.setattr(
+        outbound_store,
+        "_campaign_uses_legacy_ava_http_media",
+        repair_before_write_lock,
+    )
+
+    running = await store.list_running_campaigns()
+
+    assert [row["id"] for row in running] == [campaign["id"]]
+    saved = await store.get_campaign(campaign["id"])
+    assert saved["status"] == "running"
+    assert saved["voicemail_drop_media_uri"] == current_uri
+
+
+@pytest.mark.asyncio
+async def test_scheduler_rechecks_campaign_media_in_the_leasing_transaction(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv(
+        "AAVA_PBX_MEDIA_BASE_URL", "https://ava.example.invalid/voice"
+    )
+
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign(
+        {
+            "name": "Lease recheck",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/voice/"
+                + "b" * 64
+                + "/prompt.ulaw?signature="
+                + "c" * 64
+            ),
+        }
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
+
+    assert [row["id"] for row in await store.list_running_campaigns()] == [
+        campaign["id"]
+    ]
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET voicemail_drop_media_uri=? WHERE id=?",
+            (
+                "sound:https://ava.example.invalid/voice/prompt.ulaw?signature="
+                + "d" * 64,
+                campaign["id"],
+            ),
+        )
+
+    assert await store.lease_pending_leads(campaign["id"], limit=1) == []
+    assert (await store.get_campaign(campaign["id"]))["status"] == "paused"
+    leads = await store.list_leads(campaign["id"])
+    assert [lead["state"] for lead in leads["leads"]] == ["pending"]
+
+
+@pytest.mark.asyncio
+async def test_lease_binds_the_current_campaign_snapshot_after_restart(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv(
+        "AAVA_PBX_MEDIA_BASE_URL", "https://ava.example.invalid/voice"
+    )
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign(
+        {
+            "name": "Lease snapshot",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/voice/"
+                + "a" * 64
+                + "/prompt.ulaw?signature="
+                + "b" * 64
+            ),
+        }
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    listed = None
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
+    listed = (await store.list_running_campaigns())[0]
+    replacement_uri = (
+        "sound:https://ava.example.invalid/voice/"
+        + "c" * 64
+        + "/prompt.ulaw?signature="
+        + "d" * 64
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='paused', "
+            "voicemail_drop_media_uri=? WHERE id=?",
+            (replacement_uri, campaign["id"]),
+        )
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
+
+    leased = await store.lease_pending_leads(campaign["id"], limit=1)
+
+    assert listed["voicemail_drop_media_uri"] != replacement_uri
+    assert leased[0]["_campaign_snapshot"]["voicemail_drop_media_uri"] == replacement_uri
+
+
+@pytest.mark.asyncio
+async def test_mark_dialing_rejects_a_campaign_changed_after_lease(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv(
+        "AAVA_PBX_MEDIA_BASE_URL", "https://ava.example.invalid/voice"
+    )
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign(
+        {
+            "name": "Lease generation",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/voice/"
+                + "a" * 64
+                + "/prompt.ulaw?signature="
+                + "b" * 64
+            ),
+        }
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
+
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    leased_campaign = lead["_campaign_snapshot"]
+    attempt_id = await store.create_attempt(campaign["id"], lead["id"])
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running', "
+            "updated_at_utc='new-generation', voicemail_drop_media_uri=? "
+            "WHERE id=?",
+            (
+                "sound:https://ava.example.invalid/voice/"
+                + "c" * 64
+                + "/prompt.ulaw?signature="
+                + "d" * 64,
+                campaign["id"],
+            ),
+        )
+
+    assert not await store.mark_lead_dialing(
+        lead["id"],
+        attempt_id=attempt_id,
+        expected_campaign=leased_campaign,
+    )
+    saved = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert saved["state"] == "leased"
+
+
+@pytest.mark.asyncio
+async def test_release_exact_undialed_lease_closes_its_attempt(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    store = OutboundStore(db_path=str(tmp_path / "call_history.db"))
+    campaign = await store.create_campaign(
+        {"name": "Release exact lease", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    await store.set_campaign_status(campaign["id"], "running")
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    attempt_id = await store.create_attempt(campaign["id"], lead["id"])
+
+    released = await store.release_leased_lead(
+        lead["id"],
+        expected_lease_updated_at=lead["updated_at_utc"],
+        attempt_id=attempt_id,
+        reason="fixture admission changed",
+    )
+
+    assert released
+    saved = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert saved["state"] == "pending"
+    attempt = (await store.list_attempts(campaign["id"]))["attempts"][0]
+    assert attempt["outcome"] == "canceled"
+    assert attempt["error_message"] == "fixture admission changed"
+    assert attempt["ended_at_utc"] is not None
+
+
+@pytest.mark.asyncio
+async def test_stale_lease_generation_cannot_release_its_successor(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    store = OutboundStore(db_path=str(tmp_path / "call_history.db"))
+    campaign = await store.create_campaign(
+        {"name": "Lease successor", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    await store.set_campaign_status(campaign["id"], "running")
+    first = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    first_attempt = await store.create_attempt(campaign["id"], first["id"])
+    assert await store.release_leased_lead(
+        first["id"],
+        expected_lease_token=first["lease_token"],
+        attempt_id=first_attempt,
+    )
+
+    second = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    second_attempt = await store.create_attempt(campaign["id"], second["id"])
+    assert not await store.release_leased_lead(
+        first["id"],
+        expected_lease_token=first["lease_token"],
+        attempt_id=first_attempt,
+    )
+
+    saved = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert saved["state"] == "leased"
+    attempts = {
+        item["id"]: item
+        for item in (await store.list_attempts(campaign["id"]))["attempts"]
+    }
+    assert attempts[second_attempt]["ended_at_utc"] is None
+
+
+@pytest.mark.asyncio
+async def test_mark_dialing_rejects_an_expired_lease(tmp_path, monkeypatch):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign(
+        {"name": "Expired lease", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    campaign = await store.set_campaign_status(campaign["id"], "running")
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    attempt_id = await store.create_attempt(campaign["id"], lead["id"])
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_leads SET leased_until_utc=? WHERE id=?",
+            ("2000-01-01T00:00:00+00:00", lead["id"]),
+        )
+
+    assert not await store.mark_lead_dialing(
+        lead["id"],
+        attempt_id=attempt_id,
+        expected_campaign=campaign,
+        expected_lease_updated_at=lead["updated_at_utc"],
+        expected_lease_token=lead["lease_token"],
+    )
+    assert (await store.list_leads(campaign["id"]))["leads"][0]["state"] == "leased"
+
+
+@pytest.mark.asyncio
+async def test_lease_token_survives_a_csv_metadata_update_for_release(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    store = OutboundStore(db_path=str(tmp_path / "call_history.db"))
+    campaign = await store.create_campaign(
+        {"name": "Metadata update", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(
+        campaign["id"], b"name,phone_number\nBefore,1001\n"
+    )
+    await store.set_campaign_status(campaign["id"], "running")
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    await store.import_leads_csv(
+        campaign["id"],
+        b"name,phone_number\nAfter,1001\n",
+        skip_existing=False,
+    )
+
+    assert await store.release_leased_lead(
+        lead["id"], expected_lease_token=lead["lease_token"]
+    )
+    saved = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert saved["name"] == "After"
+    assert saved["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_csv_agent_change_rejects_old_attempt_and_releases_its_lease(tmp_path):
+    from src.core.outbound_store import OutboundStore
+
+    store = OutboundStore(db_path=str(tmp_path / "call_history.db"))
+    campaign = await store.create_campaign({"name": "Agent revision", "voicemail_drop_enabled": False})
+    await store.import_leads_csv(campaign["id"], b"phone_number,agent\n1001,sales\n", known_agents=["sales", "support"])
+    campaign = await store.set_campaign_status(campaign["id"], "running")
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    attempt = await store.create_attempt(
+        campaign["id"], lead["id"], context="sales", expected_campaign=campaign,
+        expected_lease_token=lead["lease_token"], expected_lease_updated_at=lead["updated_at_utc"],
+    )
+    assert attempt is not None
+    await store.import_leads_csv(campaign["id"], b"phone_number,agent\n1001,support\n", skip_existing=False, known_agents=["sales", "support"])
+
+    assert not await store.mark_lead_dialing(
+        lead["id"], attempt_id=attempt, expected_campaign=campaign,
+        expected_lease_token=lead["lease_token"], expected_lease_updated_at=lead["updated_at_utc"],
+    )
+    assert await store.release_leased_lead(lead["id"], expected_lease_token=lead["lease_token"], attempt_id=attempt)
+    assert await store.get_active_attempt_runtime_context(attempt) is None
+    current = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert current["state"] == "pending"
+    assert current["context_override"] == "support"
+    assert current["attempt_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successor_dialing", [False, True])
+async def test_superseded_undialed_attempt_closes_without_changing_successor(tmp_path, successor_dialing):
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign({"name": "Expired ownership", "voicemail_drop_enabled": False})
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    campaign = await store.set_campaign_status(campaign["id"], "running")
+    first = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    first_attempt = await store.create_attempt(campaign["id"], first["id"], expected_lease_token=first["lease_token"])
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE outbound_leads SET leased_until_utc=? WHERE id=?", ("2000-01-01T00:00:00+00:00", first["id"]))
+    second = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    second_attempt = await store.create_attempt(campaign["id"], second["id"], expected_lease_token=second["lease_token"])
+    if successor_dialing:
+        assert await store.mark_lead_dialing(second["id"], attempt_id=second_attempt, expected_lease_token=second["lease_token"])
+    before = (await store.list_leads(campaign["id"]))["leads"][0]
+
+    assert not await store.release_leased_lead(first["id"], expected_lease_token=first["lease_token"], attempt_id=first_attempt)
+    assert await store.get_active_attempt_runtime_context(first_attempt) is None
+    assert await store.get_active_attempt_runtime_context(second_attempt) is not None
+    after = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert after == before
+    attempts = {item["id"]: item for item in (await store.list_attempts(campaign["id"]))["attempts"]}
+    assert attempts[first_attempt]["outcome"] == "canceled"
+    assert attempts[second_attempt]["ended_at_utc"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "dial"])
+@pytest.mark.parametrize("boundary", ["absolute", "daily"])
+async def test_window_is_rechecked_after_admission_lock(tmp_path, monkeypatch, operation, boundary):
+    from src.core import outbound_store
+
+    clock = [datetime(2026, 12, 6, 12, 0, 59, tzinfo=timezone.utc)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz is not None else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(outbound_store, "datetime", Clock)
+    store = outbound_store.OutboundStore(db_path=str(tmp_path / "call_history.db"))
+    campaign = await store.create_campaign({
+        "name": "Window closes at admission", "voicemail_drop_enabled": False,
+        "run_end_at_utc": clock[0].isoformat() if boundary == "absolute" else None,
+        "daily_window_start_local": "00:00", "daily_window_end_local": "12:00" if boundary == "daily" else "00:00",
+    })
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    campaign = await store.set_campaign_status(campaign["id"], "running")
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    attempt = None
+    if operation == "dial":
+        attempt = await store.create_attempt(campaign["id"], lead["id"], expected_lease_token=lead["lease_token"])
+        assert attempt is not None
+    connection = store._get_connection
+
+    class WindowClosingConnection:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def execute(self, sql, *args):
+            result = self.inner.execute(sql, *args)
+            if sql == "BEGIN IMMEDIATE":
+                clock[0] = datetime(2026, 12, 6, 12, 1, tzinfo=timezone.utc)
+            return result
+
+    monkeypatch.setattr(store, "_get_connection", lambda: WindowClosingConnection(connection()))
+    if operation == "create":
+        assert await store.create_attempt(campaign["id"], lead["id"], expected_campaign=campaign, expected_lease_token=lead["lease_token"]) is None
+    else:
+        assert not await store.mark_lead_dialing(lead["id"], attempt_id=attempt, expected_campaign=campaign, expected_lease_token=lead["lease_token"])
+    assert await store.release_leased_lead(lead["id"], expected_lease_token=lead["lease_token"], attempt_id=attempt)
+    current = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert current["state"] == "pending"
+    assert current["attempt_count"] == 0
+    if attempt is not None:
+        assert await store.get_active_attempt_runtime_context(attempt) is None
+
+
+@pytest.mark.asyncio
+async def test_running_campaign_is_checked_without_an_expected_snapshot(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    store = OutboundStore(db_path=str(tmp_path / "call_history.db"))
+    campaign = await store.create_campaign(
+        {"name": "Campaign gate", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    campaign = await store.set_campaign_status(campaign["id"], "running")
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    await store.set_campaign_status(campaign["id"], "paused")
+
+    assert not await store.mark_lead_dialing(
+        lead["id"],
+        expected_lease_updated_at=lead["updated_at_utc"],
+        expected_lease_token=lead["lease_token"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_release_after_dialing_does_not_cancel_the_active_attempt(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    store = OutboundStore(db_path=str(tmp_path / "call_history.db"))
+    campaign = await store.create_campaign(
+        {"name": "Dial handoff", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    campaign = await store.set_campaign_status(campaign["id"], "running")
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    attempt = await store.create_attempt(
+        campaign["id"],
+        lead["id"],
+        expected_campaign=campaign,
+        expected_lease_token=lead["lease_token"],
+    )
+    assert attempt is not None
+    assert await store.mark_lead_dialing(
+        lead["id"],
+        attempt_id=attempt,
+        expected_campaign=campaign,
+        expected_lease_token=lead["lease_token"],
+    )
+
+    assert not await store.release_leased_lead(
+        lead["id"],
+        expected_lease_token=lead["lease_token"],
+        attempt_id=attempt,
+    )
+    saved_lead = (await store.list_leads(campaign["id"]))["leads"][0]
+    saved_attempt = (await store.list_attempts(campaign["id"]))["attempts"][0]
+    assert saved_lead["state"] == "dialing"
+    assert saved_attempt["ended_at_utc"] is None
+    assert saved_attempt["outcome"] is None
+
+
+@pytest.mark.asyncio
+async def test_guarded_attempt_creation_rejects_a_successor_lease(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign(
+        {"name": "Attempt lease gate", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    campaign = await store.set_campaign_status(campaign["id"], "running")
+    first = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_leads SET leased_until_utc=? WHERE id=?",
+            ("2000-01-01T00:00:00+00:00", first["id"]),
+        )
+    second = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+
+    attempt = await store.create_attempt(
+        campaign["id"],
+        first["id"],
+        expected_campaign=campaign,
+        expected_lease_updated_at=first["updated_at_utc"],
+        expected_lease_token=first["lease_token"],
+    )
+
+    assert attempt is None
+    assert (await store.list_attempts(campaign["id"]))["total"] == 0
+    current = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert current["lease_token"] == second["lease_token"]
+
+
+@pytest.mark.asyncio
+async def test_stop_with_cancellation_cancels_pending_and_leased_leads(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    store = OutboundStore(db_path=str(tmp_path / "call_history.db"))
+    campaign = await store.create_campaign(
+        {"name": "Stop cancellation", "voicemail_drop_enabled": False}
+    )
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n1002\n")
+    await store.set_campaign_status(campaign["id"], "running")
+    leased = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+
+    await store.set_campaign_status(
+        campaign["id"], "stopped", cancel_pending=True
+    )
+
+    leads = (await store.list_leads(campaign["id"]))["leads"]
+    assert {lead["state"] for lead in leads} == {"canceled"}
+    saved_lease = next(lead for lead in leads if lead["id"] == leased["id"])
+    assert saved_lease["leased_until_utc"] is None
+    assert saved_lease["lease_token"] is None
+
+
+@pytest.mark.asyncio
+async def test_current_media_scheduler_poll_remains_read_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv(
+        "AAVA_PBX_MEDIA_BASE_URL", "https://ava.example.invalid/voice"
+    )
+
+    from src.core.outbound_store import OutboundStore
+
+    db_path = str(tmp_path / "call_history.db")
+    store = OutboundStore(db_path=db_path)
+    campaign = await store.create_campaign(
+        {
+            "name": "Read-only scheduler poll",
+            "voicemail_drop_enabled": True,
+            "voicemail_drop_media_uri": (
+                "sound:https://ava.example.invalid/voice/"
+                + "b" * 64
+                + "/prompt.ulaw?signature="
+                + "c" * 64
+            ),
+        }
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
+
+    statements = []
+    original_connection = store._get_connection
+
+    def observed_connection():
+        connection = original_connection()
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(store, "_get_connection", observed_connection)
+
+    assert [row["id"] for row in await store.list_running_campaigns()] == [
+        campaign["id"]
+    ]
+    assert not any(
+        statement.strip().upper().startswith("BEGIN IMMEDIATE")
+        for statement in statements
+    )
+    assert not any(
+        statement.lstrip().upper().startswith(("INSERT ", "UPDATE ", "DELETE "))
+        for statement in statements
+    )
+
+
+def test_legacy_ava_media_requires_configured_origin(monkeypatch):
+    from src.core.outbound_store import _is_legacy_ava_http_media_uri
+
+    monkeypatch.delenv("AAVA_PBX_MEDIA_BASE_URL", raising=False)
+    assert not _is_legacy_ava_http_media_uri(
+        "sound:https://ava.example.invalid/api/pbx-media/prompt.ulaw"
+        "?signature=" + "a" * 64
+    )
+    assert not _is_legacy_ava_http_media_uri(
+        "sound:https://ava.example.invalid/unrelated/prompt.ulaw"
+        "?signature=" + "a" * 64
+    )
+
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv(
+        "AAVA_PBX_MEDIA_BASE_URL", "https://ava.example.invalid/voice"
+    )
+    assert _is_legacy_ava_http_media_uri(
+        "sound:https://ava.example.invalid/voice/prompt.ulaw"
+        "?signature=" + "a" * 64
+    )
+    assert _is_legacy_ava_http_media_uri(
+        "sound:https://ava.example.invalid/api/pbx-media/prompt.ulaw"
+        "?signature=" + "a" * 64
+    )
+    assert not _is_legacy_ava_http_media_uri(
+        "sound:https://ava.example.invalid/VOICE/prompt.ulaw"
+        "?signature=" + "a" * 64
+    )
+    for path in ("/voice//prompt.ulaw", "/voice/prompt.ulaw/", "/voice//prompt.ulaw/"):
+        assert not _is_legacy_ava_http_media_uri(
+            "sound:https://ava.example.invalid" + path + "?signature=" + "a" * 64
+        )
+
+    monkeypatch.setenv("AAVA_PBX_MEDIA_BASE_URL", "https://ava.example.invalid/")
+    assert _is_legacy_ava_http_media_uri(
+        "sound:https://ava.example.invalid/api/pbx-media/prompt.ulaw"
+        "?signature=" + "a" * 64
+    )
 
 
 @pytest.mark.asyncio
@@ -340,6 +1222,29 @@ def test_outbound_schema_migration_marks_existing_selectors_as_ai_context(
     assert lead_method == "ai_context"
 
 
+def test_outbound_store_disables_if_required_lease_migration_is_missing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    from src.core.outbound_store import OutboundStore
+
+    monkeypatch.setattr(
+        OutboundStore,
+        "_CREATE_TABLES_SQL",
+        ["CREATE TABLE IF NOT EXISTS outbound_leads (id TEXT PRIMARY KEY)"],
+    )
+    monkeypatch.setattr(
+        OutboundStore,
+        "_ensure_schema_sync",
+        lambda _self, _conn: None,
+    )
+
+    store = OutboundStore(db_path=str(tmp_path / "missing-migration.db"))
+
+    assert not store._enabled
+    assert not store._initialized
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleared", ["", "  ", None])
 async def test_running_voicemail_edits_preserve_valid_merged_recording(tmp_path, monkeypatch, cleared):
@@ -438,6 +1343,7 @@ async def test_start_and_patch_serialize_voicemail_invariant_across_store_instan
 async def _synthetic_dialed_attempt(store):
     campaign = await store.create_campaign({"name": "Synthetic recovery", "voicemail_drop_enabled": False})
     await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    await store.set_campaign_status(campaign["id"], "running")
     lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
     attempt = await store.create_attempt(campaign["id"], lead["id"])
     assert await store.mark_lead_dialing(lead["id"], attempt_id=attempt)

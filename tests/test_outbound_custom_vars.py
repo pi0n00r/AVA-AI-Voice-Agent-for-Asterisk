@@ -463,11 +463,11 @@ async def test_oversized_custom_vars_fail_before_ari_originate():
     engine._outbound_build_amd_opts = Mock(return_value="")
     engine.ari_client = SimpleNamespace(originate_channel=AsyncMock())
     engine.outbound_store = SimpleNamespace(
-        finish_attempt=AsyncMock(),
-        set_lead_state=AsyncMock(),
+        release_leased_lead=AsyncMock(return_value=True),
     )
     lead = {
         "id": "lead-1",
+        "lease_token": "fixture-lease",
         "phone_number": "+15551234567",
         "custom_vars": {
             "payload": "x" * OUTBOUND_CUSTOM_VARS_MAX_SERIALIZED_BYTES
@@ -482,10 +482,8 @@ async def test_oversized_custom_vars_fail_before_ari_originate():
     await engine._outbound_originate_attempt(campaign, lead, "attempt-1")
 
     engine.ari_client.originate_channel.assert_not_awaited()
-    engine.outbound_store.finish_attempt.assert_awaited_once()
-    engine.outbound_store.set_lead_state.assert_awaited_once_with(
-        "lead-1",
-        state="failed",
-        last_outcome="error",
+    engine.outbound_store.release_leased_lead.assert_awaited_once_with(
+        "lead-1", attempt_id="attempt-1", expected_lease_token="fixture-lease",
+        permanent_error=True, reason="Outbound preparation failed",
     )
     assert "attempt-1" not in engine._outbound_attempt_meta_by_attempt_id

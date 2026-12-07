@@ -46,6 +46,7 @@ from src.audio.resampler import resample_audio
 from src.core.outbound_config import VOICEMAIL_RECORDING_REQUIRED, voicemail_drop_enabled
 from services.credential_spans import credential_spans
 from services import remote_pbx_media
+from services import pbx_probe_ownership
 from services.yaml_secrets import _fingerprint, _marker, has_markers
 from services.private_inputs import PrivateInputRoute
 from src.core.outbound_schedule import normalize_outbound_daily_window
@@ -67,8 +68,20 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/outbound", tags=["outbound"], route_class=PrivateInputRoute)
 
 _pending_probe_cleanup: set[str] = set()
+_claimed_probe_cleanup: set[str] = set()
+_active_probe_resources: set[str] = set()
+_probe_channel_applications: dict[str, str] = {}
+_uncertain_probe_creates: set[str] = set()
+_probe_create_tasks: set[asyncio.Task] = set()
+_probe_cleanup_tasks: set[asyncio.Task] = set()
+_probe_owners: dict[str, pbx_probe_ownership.Ownership] = {}
+_probe_journal_paths: dict[str, Path] = {}
 _media_thread_lock = threading.RLock()
 _LOCAL_MEDIA_FINGERPRINT_MAX_BYTES = 1024 * 1024 * 1024
+_PBX_ROUTE_PROBE_ENDPOINT = "Local/aava-route-probe@aava-route-probe/n"
+_PBX_ROUTE_PROBE_APP_ARG = "pbx-http-route-probe"
+_PBX_ROUTE_CURL_TIMEOUT_SECONDS = 10.0
+_PBX_ROUTE_CLEANUP_RESERVE_SECONDS = 2.0
 
 
 def _acquire_media_mutation_lock():
@@ -134,26 +147,21 @@ def _media_dir() -> str:
 def _delivery(
     filename: str,
     configuration: remote_pbx_media.MediaConfiguration | None = None,
+    *,
+    revision: str | None = None,
 ) -> tuple[str, str]:
     try:
         return remote_pbx_media.media_delivery_for_filename(
-            filename, configuration=configuration
+            filename, revision=revision, configuration=configuration
         )
     except remote_pbx_media.RemoteMediaConfigurationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-def _delivery_uri(
-    filename: str,
-    configuration: remote_pbx_media.MediaConfiguration | None = None,
-) -> str:
-    uri, _mode = _delivery(filename, configuration)
-    return uri
-
-
 def _persist_ulaw(prefix: str, ulaw_data: bytes) -> tuple[str, str]:
     filename = f"{prefix}-{uuid.uuid4().hex[:10]}.ulaw"
-    media_uri, delivery_mode = _delivery(filename)
+    revision = hashlib.sha256(ulaw_data).hexdigest()
+    media_uri, delivery_mode = _delivery(filename, revision=revision)
     if (
         delivery_mode in {"shared", "http"}
         and len(ulaw_data) > remote_pbx_media.remote_prompt_max_bytes()
@@ -253,9 +261,10 @@ async def _ari_request_json(
     json_body: Optional[Dict[str, Any]] = None,
     expected_statuses: tuple[int, ...] = (200,),
     connection: Optional[Dict[str, Any]] = None,
+    timeout_seconds: float = 5.0,
 ) -> Any:
     connection = connection or _ari_connection_snapshot()
-    timeout = aiohttp.ClientTimeout(total=5)
+    timeout = aiohttp.ClientTimeout(total=max(0.1, float(timeout_seconds)))
     try:
         async with aiohttp.ClientSession(
             timeout=timeout,
@@ -298,8 +307,134 @@ async def _assert_http_media_module() -> None:
         )
 
 
+async def _assert_pbx_curl_module() -> None:
+    module = await _ari_get_json("asterisk/modules/func_curl.so")
+    if (
+        not isinstance(module, dict)
+        or str(module.get("status") or "").lower() != "running"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Asterisk func_curl is not running for the bounded live "
+                "PBX route check."
+            ),
+        )
+
+
 def _deadline_remaining(deadline: float) -> float:
     return max(0.0, deadline - asyncio.get_running_loop().time())
+
+
+def _pbx_route_probe_matches(value: Any, expected_marker: str) -> bool:
+    """Accept the complete marker in plain and Asterisk hash-compatible form.
+
+    Headers are disabled on this channel only. With hashcompat disabled CURL
+    returns ``name=value``; with it enabled CURL returns the field's value.
+    The separate playback check can use cached media, not a fresh HTTP fetch.
+    """
+    name, separator, marker_value = expected_marker.partition("=")
+    if separator != "=" or not name or not marker_value:
+        return False
+    candidate = str(value or "")
+    return candidate == expected_marker or candidate == marker_value
+
+
+async def _set_and_verify_pbx_curl_timeout(
+    channel_resource: str,
+    timeout_seconds: float,
+    *,
+    connection: Dict[str, Any],
+    deadline: float,
+) -> None:
+    """Bound CURL on the temporary channel without changing PBX-wide options."""
+    value = f"{max(0.1, float(timeout_seconds)):.3f}".rstrip("0").rstrip(".")
+    remaining = _deadline_remaining(deadline)
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    await _ari_request_json(
+        "POST",
+        f"{channel_resource}/variable",
+        params={"variable": "CURLOPT(httptimeout)", "value": value},
+        expected_statuses=(204,),
+        connection=connection,
+        timeout_seconds=min(2.0, remaining),
+    )
+    remaining = _deadline_remaining(deadline)
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    result = await _ari_request_json(
+        "GET",
+        f"{channel_resource}/variable",
+        params={"variable": "CURLOPT(httptimeout)"},
+        connection=connection,
+        timeout_seconds=min(2.0, remaining),
+    )
+    try:
+        observed = float(result["value"])
+    except (KeyError, TypeError, ValueError):
+        observed = -1.0
+    if abs(observed - float(value)) > 0.001:
+        raise HTTPException(
+            status_code=409,
+            detail="The remote PBX did not retain the bounded HTTP transfer timeout.",
+        )
+
+
+async def _set_pbx_curl_body_only(
+    channel_resource: str, *, connection: Dict[str, Any], deadline: float
+) -> None:
+    for method in ("POST", "GET"):
+        remaining = _deadline_remaining(deadline)
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        params = {"variable": "CURLOPT(header)"}
+        if method == "POST":
+            params["value"] = "no"
+        result = await _ari_request_json(
+            method, f"{channel_resource}/variable", params=params,
+            expected_statuses=(204,) if method == "POST" else (200,),
+            connection=connection, timeout_seconds=min(2.0, remaining),
+        )
+        if method == "GET" and (
+            not isinstance(result, dict)
+            or str(result.get("value", "")) != "0"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The remote PBX did not disable headers on the probe channel.",
+            )
+
+
+async def _read_signed_media_before_deadline(
+    filename: str,
+    expected_revision: str,
+    *,
+    max_bytes: int,
+    deadline: float | None,
+) -> bytes:
+    remaining = (
+        remote_pbx_media.START_QUALIFICATION_TIMEOUT_SECONDS
+        if deadline is None
+        else _deadline_remaining(deadline)
+    )
+    if remaining <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX media qualification exceeded its request deadline.",
+        )
+    try:
+        return await remote_pbx_media.read_media_content_isolated(
+            filename,
+            expected_revision,
+            max_bytes=max_bytes,
+            timeout_seconds=remaining,
+        )
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX media qualification exceeded its request deadline.",
+        ) from exc
 
 
 def _regular_media_revision(path: Path, *, max_bytes: int) -> str:
@@ -386,11 +521,31 @@ def _media_content_revisions(
         uri = str(raw_uri or "").strip()
         path: Path | None = None
         if mode == "http":
-            name = remote_pbx_media.signed_filename_from_uri(
-                uri, allow_probe=False, configuration=snapshot
+            signed = remote_pbx_media.signed_media_from_uri(
+                uri, configuration=snapshot
             )
-            if name:
+            if signed:
+                name, expected_revision = signed
                 path = remote_pbx_media.media_path(name)
+                try:
+                    actual_revision = remote_pbx_media.media_content_revision(
+                        name, max_bytes=max_bytes
+                    )
+                except remote_pbx_media.MediaFileTooLargeError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The selected outbound recording exceeds the supported size limit.",
+                    ) from exc
+                except OSError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The selected outbound recording changed or is not a regular file.",
+                    ) from exc
+                if actual_revision != expected_revision:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The selected outbound recording changed after its media URL was created.",
+                    )
         elif uri.startswith("sound:ai-generated/"):
             base = _safe_ai_generated_basename(uri)
             resolved = _find_media_ulaw_path(base)
@@ -452,16 +607,13 @@ async def _assert_media_content_revisions_before_deadline(
         )
 
 
-async def _cleanup_probe_resource(
+async def _request_probe_resource_delete(
     resource: str,
     *,
     connection: Dict[str, Any],
     deadline: float,
-    register: bool = True,
 ) -> bool:
-    """Retry a generated ARI resource until it is gone or the deadline expires."""
-    if register:
-        _pending_probe_cleanup.add(resource)
+    """Make a bounded best effort to request deletion of one ARI resource."""
     for attempt in range(3):
         remaining = _deadline_remaining(deadline)
         if remaining <= 0:
@@ -471,12 +623,14 @@ async def _cleanup_probe_resource(
                 _ari_request_json(
                     "DELETE",
                     resource,
-                    expected_statuses=(204, 404),
+                    # A 404 cannot settle an ambiguous bridge/playback create:
+                    # its effect may still arrive after the HTTP task timed out.
+                    expected_statuses=(204,) if resource in _uncertain_probe_creates else (204, 404),
                     connection=connection,
                 ),
                 timeout=min(5.0, remaining),
             )
-            _pending_probe_cleanup.discard(resource)
+            _uncertain_probe_creates.discard(resource)
             return True
         except (HTTPException, asyncio.TimeoutError):
             if attempt < 2 and _deadline_remaining(deadline) > 0.25:
@@ -484,32 +638,322 @@ async def _cleanup_probe_resource(
     return False
 
 
+async def _confirm_probe_resource_absent(
+    resource: str,
+    *,
+    delete_acknowledged: bool,
+    connection: Dict[str, Any],
+    deadline: float,
+) -> bool:
+    """Retire channel ownership only after its unique application is gone."""
+    if not resource.startswith("channels/") and (
+        not delete_acknowledged or resource in _uncertain_probe_creates
+    ):
+        return False
+
+    while _deadline_remaining(deadline) > 0:
+        remaining = _deadline_remaining(deadline)
+        try:
+            application = _probe_channel_applications.get(resource)
+            if application:
+                state = await asyncio.wait_for(
+                    _ari_request_json(
+                        "GET", f"applications/{application}",
+                        expected_statuses=(200, 404), connection=connection,
+                    ),
+                    timeout=min(2.0, remaining),
+                )
+                if state is not None:
+                    # A delayed create can arrive after the first DELETE/404
+                    # and keep this app alive. Continue deleting these exact
+                    # owned IDs while awaiting server-side app disappearance.
+                    await _request_probe_resource_delete(
+                        resource, connection=connection, deadline=deadline
+                    )
+                    await asyncio.sleep(min(0.05, _deadline_remaining(deadline)))
+                    continue
+                # A late /channels/create cannot remain in this closed Stasis
+                # app. Still confirm both generated channel IDs are absent.
+                remaining = _deadline_remaining(deadline)
+                if remaining <= 0:
+                    break
+            state = await asyncio.wait_for(
+                _ari_request_json(
+                    "GET",
+                    resource,
+                    expected_statuses=(200, 404),
+                    connection=connection,
+                ),
+                timeout=min(2.0, remaining),
+            )
+            if state is None:
+                _probe_channel_applications.pop(resource, None)
+                _uncertain_probe_creates.discard(resource)
+                return True
+            if application:
+                await _request_probe_resource_delete(
+                    resource, connection=connection, deadline=deadline
+                )
+        except (HTTPException, asyncio.TimeoutError):
+            pass
+        if _deadline_remaining(deadline) > 0.05:
+            await asyncio.sleep(0.05)
+    return False
+
+
+async def _cleanup_probe_resource(
+    resource: str,
+    *,
+    connection: Dict[str, Any],
+    deadline: float,
+    register: bool = True,
+) -> bool:
+    """Retry a generated ARI resource until it is gone or the deadline expires."""
+    delete_acknowledged = await _request_probe_resource_delete(
+        resource, connection=connection, deadline=deadline
+    )
+    confirmed = await _confirm_probe_resource_absent(
+        resource,
+        delete_acknowledged=delete_acknowledged,
+        connection=connection,
+        deadline=deadline,
+    )
+    if confirmed:
+        _pending_probe_cleanup.discard(resource)
+        return True
+
+    if register:
+        _pending_probe_cleanup.add(resource)
+    return False
+
+
 async def _retry_pending_probe_cleanup(
     *, connection: Dict[str, Any], deadline: float
 ) -> None:
-    for resource in tuple(sorted(_pending_probe_cleanup)):
-        if resource not in _pending_probe_cleanup:
-            continue
-        if not await _cleanup_probe_resource(
-            resource, connection=connection, deadline=deadline, register=False
+    for resource, path in tuple(_probe_journal_paths.items()):
+        if not path.exists():
+            _pending_probe_cleanup.discard(resource)
+            _uncertain_probe_creates.discard(resource)
+            _probe_channel_applications.pop(resource, None)
+            _probe_journal_paths.pop(resource, None)
+    try:
+        recovered = pbx_probe_ownership.recover(connection)
+    except (OSError, ValueError, pbx_probe_ownership.ProbeOwnershipBusy) as exc:
+        raise HTTPException(409, "Retained remote PBX probe ownership requires reconciliation.") from exc
+    for owner in recovered:
+        _register_probe_owner(owner)
+        _pending_probe_cleanup.update(owner.data["resources"])
+    # Cancellation of the request must not release the recovery flocks while
+    # its cleanup is still running. The retained task owns both to completion.
+    async def reconcile():
+        try:
+            await _reconcile_pending_probe_cleanup(connection=connection, deadline=deadline)
+        finally:
+            for owner in recovered:
+                owner.close()
+                for resource in tuple(_probe_owners):
+                    if _probe_owners[resource] is owner:
+                        _probe_owners.pop(resource)
+
+    task = _retain_probe_task(asyncio.create_task(reconcile()), _probe_cleanup_tasks)
+    await asyncio.shield(task)
+
+
+def _register_probe_owner(owner: pbx_probe_ownership.Ownership) -> None:
+    for resource in owner.data["resources"]:
+        _probe_owners[resource] = owner
+        _probe_journal_paths[resource] = owner.path
+        if owner.data["application"] and resource.startswith("channels/"):
+            _probe_channel_applications[resource] = owner.data["application"]
+    _uncertain_probe_creates.update(owner.data["uncertain"])
+
+
+def _own_probe(resources: tuple[str, ...], application: str | None, connection: dict) -> None:
+    try:
+        _register_probe_owner(pbx_probe_ownership.create(resources, application, connection))
+    except (OSError, ValueError, pbx_probe_ownership.ProbeOwnershipBusy) as exc:
+        raise HTTPException(409, "Cannot retain remote PBX probe ownership before creation.") from exc
+
+
+def _retain_probe_task(task: asyncio.Task, registry: set[asyncio.Task]) -> asyncio.Task:
+    registry.add(task)
+    def completed(result: asyncio.Task) -> None:
+        registry.discard(result)
+        if not result.cancelled():
+            result.exception()
+    task.add_done_callback(completed)
+    return task
+
+
+def _start_probe_cleanup(resources: tuple[str, ...], connection: dict, deadline: float) -> asyncio.Task:
+    _pending_probe_cleanup.update(resources)
+
+    async def cleanup():
+        for owner in {_probe_owners[r] for r in resources if r in _probe_owners}:
+            try:
+                owner.cleaning()
+            except OSError:
+                # The pre-dispatch record still owns the resources. Failure to
+                # update its phase must never prevent remote cleanup from running.
+                logger.warning("Could not persist PBX probe cleanup phase", exc_info=True)
+        return await _cleanup_probe_resources(resources, connection=connection, deadline=deadline)
+
+    return _retain_probe_task(asyncio.create_task(cleanup()), _probe_cleanup_tasks)
+
+
+async def _reconcile_pending_probe_cleanup(
+    *, connection: Dict[str, Any], deadline: float
+) -> None:
+    if _pending_probe_cleanup.intersection(_active_probe_resources):
+        raise HTTPException(
+            status_code=409,
+            detail="A previous remote PBX media probe still requires cleanup.",
+        )
+    candidates = tuple(
+        resource
+        for resource in sorted(_pending_probe_cleanup)
+        if resource in _pending_probe_cleanup
+        and resource not in _active_probe_resources
+    )
+    if any(resource in _claimed_probe_cleanup for resource in candidates):
+        raise HTTPException(
+            status_code=409,
+            detail="A previous remote PBX media probe still requires cleanup.",
+        )
+    resources = tuple(
+        resource for resource in candidates if resource not in _claimed_probe_cleanup
+    )
+    if candidates and not resources:
+        raise HTTPException(
+            status_code=409,
+            detail="A previous remote PBX media probe still requires cleanup.",
+        )
+    _claimed_probe_cleanup.update(resources)
+    try:
+        if resources and not await _cleanup_probe_resources(
+            resources,
+            connection=connection,
+            deadline=deadline,
+            retry_pending=True,
         ):
             raise HTTPException(
                 status_code=409,
                 detail="A previous remote PBX media probe still requires cleanup.",
             )
+    finally:
+        _claimed_probe_cleanup.difference_update(resources)
 
 
 async def _cleanup_probe_resources(
-    resources: tuple[str, ...], *, connection: Dict[str, Any], deadline: float
+    resources: tuple[str, ...],
+    *,
+    connection: Dict[str, Any],
+    deadline: float,
+    retry_pending: bool = False,
 ) -> bool:
-    results = []
-    for resource in resources:
-        results.append(
-            await _cleanup_probe_resource(
-                resource, connection=connection, deadline=deadline
+    confirmed: set[str] = set()
+    delete_tasks: dict[str, asyncio.Task[Any]] = {}
+    confirm_tasks: dict[str, asyncio.Task[Any]] = {}
+    non_channel_confirms: dict[str, asyncio.Task[Any]] = {}
+    try:
+        delete_tasks = {
+            resource: asyncio.create_task(
+                _request_probe_resource_delete(
+                    resource, connection=connection, deadline=deadline
+                )
             )
+            for resource in resources
+        }
+        # Channel DELETE is a soft-hangup request. Poll channel absence in
+        # parallel so a slow DELETE response cannot consume the whole cleanup
+        # window after Asterisk has already removed the channel.
+        confirm_tasks = {
+            resource: asyncio.create_task(
+                _confirm_probe_resource_absent(
+                    resource,
+                    delete_acknowledged=False,
+                    connection=connection,
+                    deadline=deadline,
+                )
+            )
+            for resource in resources
+            if resource.startswith("channels/")
+        }
+        channel_resources = tuple(confirm_tasks)
+        if channel_resources:
+            channel_results = await asyncio.gather(
+                *(confirm_tasks[resource] for resource in channel_resources),
+                return_exceptions=True,
+            )
+            for resource, result in zip(channel_resources, channel_results):
+                if result is True:
+                    confirmed.add(resource)
+                    _pending_probe_cleanup.discard(resource)
+                    delete_task = delete_tasks[resource]
+                    if not delete_task.done():
+                        delete_task.cancel()
+
+        delete_results = await asyncio.gather(
+            *delete_tasks.values(), return_exceptions=True
         )
-    return all(results)
+        acknowledgements = {
+            resource: result is True
+            for resource, result in zip(delete_tasks, delete_results)
+        }
+        non_channels = tuple(
+            resource for resource in resources if not resource.startswith("channels/")
+        )
+        non_channel_confirms = {
+            resource: asyncio.create_task(
+                _confirm_probe_resource_absent(
+                    resource,
+                    delete_acknowledged=acknowledgements[resource],
+                    connection=connection,
+                    deadline=deadline,
+                )
+            )
+            for resource in non_channels
+        }
+        non_channel_results = await asyncio.gather(
+            *non_channel_confirms.values(), return_exceptions=True
+        )
+        for resource, result in zip(non_channel_confirms, non_channel_results):
+            if result is True:
+                confirmed.add(resource)
+                _pending_probe_cleanup.discard(resource)
+    finally:
+        outstanding = [
+            task
+            for task in (*delete_tasks.values(), *confirm_tasks.values(), *non_channel_confirms.values())
+            if not task.done()
+        ]
+        for task in outstanding:
+            task.cancel()
+        if outstanding:
+            await asyncio.gather(*outstanding, return_exceptions=True)
+        unresolved = set(resources).difference(confirmed)
+        if retry_pending:
+            unresolved.intersection_update(_pending_probe_cleanup)
+        else:
+            _pending_probe_cleanup.update(unresolved)
+        _active_probe_resources.difference_update(resources)
+        persistence_error = None
+        for owner in {_probe_owners[r] for r in resources if r in _probe_owners}:
+            owned = set(owner.data["resources"])
+            try:
+                owner.finish(owned - confirmed, _uncertain_probe_creates)
+            except OSError as exc:
+                _pending_probe_cleanup.update(owned)
+                persistence_error = exc
+            finally:
+                for resource in owned:
+                    _probe_owners.pop(resource, None)
+            if persistence_error is None:
+                for resource in owned & confirmed:
+                    _probe_journal_paths.pop(resource, None)
+        if persistence_error is not None:
+            raise persistence_error
+    return len(confirmed) == len(resources)
 
 
 async def _probe_http_media_on_pbx(
@@ -518,13 +962,14 @@ async def _probe_http_media_on_pbx(
     timeout_seconds: float = 30.0,
     deadline: float | None = None,
 ) -> None:
-    """Make the remote PBX fetch exact media without creating a call channel."""
+    """Play the saved URI on a holding bridge; Asterisk may use its cache."""
     loop = asyncio.get_running_loop()
     hard_deadline = deadline or (
         loop.time() + remote_pbx_media.START_QUALIFICATION_TIMEOUT_SECONDS
     )
     operation_deadline = (
-        hard_deadline - remote_pbx_media.START_QUALIFICATION_CLEANUP_RESERVE_SECONDS
+        hard_deadline
+        - remote_pbx_media.START_QUALIFICATION_CLEANUP_RESERVE_SECONDS
     )
     if operation_deadline <= loop.time():
         raise HTTPException(status_code=409, detail="Remote PBX media qualification timed out.")
@@ -536,10 +981,13 @@ async def _probe_http_media_on_pbx(
     succeeded = False
     cleanup_failed = False
     connection = _ari_connection_snapshot()
+    resources = (playback_resource, bridge_resource)
+    await _retry_pending_probe_cleanup(
+        connection=connection, deadline=operation_deadline
+    )
+    _own_probe(resources, None, connection)
+    _active_probe_resources.update(resources)
     try:
-        await _retry_pending_probe_cleanup(
-            connection=connection, deadline=operation_deadline
-        )
         session_timeout = max(1.0, _deadline_remaining(operation_deadline))
         timeout = aiohttp.ClientTimeout(total=session_timeout)
         async with asyncio.timeout_at(operation_deadline):
@@ -553,6 +1001,8 @@ async def _probe_http_media_on_pbx(
                     auth=aiohttp.BasicAuth(connection["username"], connection["password"]),
                     ssl=connection["ssl_verify"],
                 ) as events:
+                    _probe_owners[bridge_resource].creating(bridge_resource)
+                    _uncertain_probe_creates.add(bridge_resource)
                     await _ari_request_json(
                         "POST",
                         bridge_resource,
@@ -560,6 +1010,10 @@ async def _probe_http_media_on_pbx(
                         expected_statuses=(200, 201),
                         connection=connection,
                     )
+                    _uncertain_probe_creates.discard(bridge_resource)
+                    _probe_owners[bridge_resource].created(bridge_resource)
+                    _probe_owners[playback_resource].creating(playback_resource)
+                    _uncertain_probe_creates.add(playback_resource)
                     await _ari_request_json(
                         "POST",
                         f"{bridge_resource}/play/{playback_id}",
@@ -567,6 +1021,8 @@ async def _probe_http_media_on_pbx(
                         expected_statuses=(200, 201),
                         connection=connection,
                     )
+                    _uncertain_probe_creates.discard(playback_resource)
+                    _probe_owners[playback_resource].created(playback_resource)
                     playback_deadline = min(
                         operation_deadline, loop.time() + float(timeout_seconds)
                     )
@@ -585,6 +1041,7 @@ async def _probe_http_media_on_pbx(
                                 and str(playback.get("id") or "") == playback_id
                             ):
                                 succeeded = str(playback.get("state") or "").lower() == "done"
+                                _uncertain_probe_creates.discard(playback_resource)
                                 break
                         elif message.type in {
                             aiohttp.WSMsgType.CLOSE,
@@ -600,15 +1057,7 @@ async def _probe_http_media_on_pbx(
             detail="Remote PBX media verification could not observe terminal playback.",
         ) from exc
     finally:
-        resources = (playback_resource, bridge_resource)
-        # Register both generated IDs before the first await. A requester
-        # disconnect can cancel this probe at any cleanup suspension point.
-        _pending_probe_cleanup.update(resources)
-        cleanup_task = asyncio.create_task(
-            _cleanup_probe_resources(
-                resources, connection=connection, deadline=hard_deadline
-            )
-        )
+        cleanup_task = _start_probe_cleanup(resources, connection, hard_deadline)
         try:
             cleanup_failed = not await asyncio.shield(cleanup_task)
         except asyncio.CancelledError:
@@ -636,6 +1085,211 @@ async def _probe_http_media_on_pbx(
         raise HTTPException(
             status_code=409,
             detail="The remote PBX could not retrieve the selected HTTP media.",
+        )
+
+
+async def _probe_pbx_http_route(
+    *,
+    deadline: float | None,
+    configuration: remote_pbx_media.MediaConfiguration,
+    playback_timeout_seconds: float,
+) -> None:
+    """Make Asterisk fetch an expiring marker on a temporary internal channel."""
+    loop = asyncio.get_running_loop()
+    hard_deadline = deadline or (
+        loop.time() + remote_pbx_media.START_QUALIFICATION_TIMEOUT_SECONDS
+    )
+    playback_reserve = max(1.0, float(playback_timeout_seconds))
+    operation_deadline = (
+        hard_deadline
+        - remote_pbx_media.START_QUALIFICATION_CLEANUP_RESERVE_SECONDS
+        - playback_reserve
+    )
+    if operation_deadline <= loop.time():
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX route verification exceeded its request deadline.",
+        )
+    await _assert_pbx_curl_module()
+    remaining = _deadline_remaining(operation_deadline)
+    probe_url, expected_marker = remote_pbx_media.pbx_route_probe(
+        lifetime_seconds=min(120, max(1, int(remaining))),
+        configuration=configuration,
+    )
+    connection = _ari_connection_snapshot()
+    token = uuid.uuid4().hex
+    application = f"aava-route-probe-{token}"
+    channel_id = f"aava-route-probe-a-{token}"
+    other_channel_id = f"aava-route-probe-b-{token}"
+    resources = (f"channels/{channel_id}", f"channels/{other_channel_id}")
+    cleanup_failed = False
+    create_task: asyncio.Task[Any] | None = None
+    route_verified = False
+
+    await _retry_pending_probe_cleanup(
+        connection=connection, deadline=operation_deadline
+    )
+    _own_probe(resources, application, connection)
+    _active_probe_resources.update(resources)
+    _probe_channel_applications.update({resource: application for resource in resources})
+    try:
+        session_timeout = max(1.0, _deadline_remaining(operation_deadline))
+        timeout = aiohttp.ClientTimeout(total=session_timeout)
+        async with asyncio.timeout_at(operation_deadline):
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                # Register a dedicated Stasis application so the created Local
+                # channel never enters Ava's call engine. /channels/create does
+                # not dial the Local endpoint or execute its dialplan target.
+                async with session.ws_connect(
+                    connection["events_url"],
+                    params={"app": application},
+                    auth=aiohttp.BasicAuth(
+                        connection["username"], connection["password"]
+                    ),
+                    ssl=connection["ssl_verify"],
+                ) as events:
+                    create_task = asyncio.create_task(
+                        _ari_request_json(
+                            "POST",
+                            "channels/create",
+                            params={
+                                "endpoint": _PBX_ROUTE_PROBE_ENDPOINT,
+                                "app": application,
+                                "appArgs": _PBX_ROUTE_PROBE_APP_ARG,
+                                "channelId": channel_id,
+                                "otherChannelId": other_channel_id,
+                                "formats": "ulaw",
+                            },
+                            expected_statuses=(200, 201),
+                            connection=connection,
+                        )
+                    )
+                    _retain_probe_task(create_task, _probe_create_tasks)
+                    created = await asyncio.shield(create_task)
+                    if (
+                        not isinstance(created, dict)
+                        or str(created.get("id") or "") != channel_id
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="The remote PBX returned an unexpected route-probe channel.",
+                        )
+
+                    while True:
+                        remaining = _deadline_remaining(operation_deadline)
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError
+                        message = await asyncio.wait_for(
+                            events.receive(), timeout=remaining
+                        )
+                        if message.type == aiohttp.WSMsgType.TEXT:
+                            event = json.loads(message.data)
+                            channel = (
+                                event.get("channel")
+                                if isinstance(event, dict)
+                                else None
+                            )
+                            if (
+                                isinstance(event, dict)
+                                and event.get("type") == "StasisStart"
+                                and event.get("application") == application
+                                and isinstance(channel, dict)
+                                and str(channel.get("id") or "") == channel_id
+                            ):
+                                break
+                        elif message.type in {
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.ERROR,
+                        }:
+                            raise ValueError(
+                                "ARI event stream closed before StasisStart"
+                            )
+
+                    curl_deadline = (
+                        operation_deadline - _PBX_ROUTE_CLEANUP_RESERVE_SECONDS
+                    )
+                    usable = _deadline_remaining(curl_deadline)
+                    if usable <= 0:
+                        raise asyncio.TimeoutError
+                    transfer_timeout = 0.0
+                    await _set_pbx_curl_body_only(
+                        resources[0], connection=connection, deadline=curl_deadline
+                    )
+                    request_budget = usable
+                    for _attempt in range(3):
+                        if request_budget <= 1.0:
+                            raise asyncio.TimeoutError
+                        transfer_timeout = min(
+                            _PBX_ROUTE_CURL_TIMEOUT_SECONDS,
+                            max(0.1, request_budget - 1.0),
+                        )
+                        await _set_and_verify_pbx_curl_timeout(
+                            resources[0],
+                            transfer_timeout,
+                            connection=connection,
+                            deadline=curl_deadline,
+                        )
+                        request_budget = _deadline_remaining(curl_deadline)
+                        if request_budget >= transfer_timeout + 0.5:
+                            break
+                    else:
+                        raise asyncio.TimeoutError
+
+                    result = await _ari_request_json(
+                        "GET",
+                        f"{resources[0]}/variable",
+                        params={"variable": f"CURL({probe_url})"},
+                        connection=connection,
+                        timeout_seconds=min(transfer_timeout + 1.0, request_budget),
+                    )
+                    if (
+                        not isinstance(result, dict)
+                        or not _pbx_route_probe_matches(
+                            result.get("value"), expected_marker
+                        )
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="The remote PBX could not verify the live HTTP route to Ava.",
+                        )
+                    route_verified = True
+    except HTTPException:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="The remote PBX could not complete the live HTTP route check.",
+        ) from exc
+    finally:
+        # Local HTTP completion is not a server-effect fence. Closing the unique
+        # Stasis app prevents a late no-dial channel from remaining in Stasis.
+        # Cleanup requires application disappearance AND both channel absences.
+        _pending_probe_cleanup.update(resources)
+        cleanup_deadline = operation_deadline if route_verified else hard_deadline
+        cleanup_task = _start_probe_cleanup(resources, connection, cleanup_deadline)
+        try:
+            cleanup_failed = not await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            remaining = _deadline_remaining(cleanup_deadline)
+            if remaining > 0:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(cleanup_task), timeout=remaining
+                    )
+                except (asyncio.TimeoutError, HTTPException):
+                    pass
+            raise
+        if cleanup_failed:
+            logger.warning(
+                "Could not remove both remote route-probe channels primary=%s secondary=%s",
+                channel_id,
+                other_channel_id,
+            )
+    if cleanup_failed:
+        raise HTTPException(
+            status_code=409,
+            detail="Remote PBX route-probe cleanup could not be confirmed.",
         )
 
 
@@ -682,43 +1336,61 @@ async def _assert_remote_media_available(
                 status_code=409,
                 detail="The selected Ava media URL does not match the active HTTP media endpoint.",
             )
-        signed_filename = remote_pbx_media.signed_filename_from_uri(
-            uri, allow_probe=False, configuration=snapshot
+        signed_media = remote_pbx_media.signed_media_from_uri(
+            uri, configuration=snapshot
         )
         if (
             remote_pbx_media.uri_targets_media_endpoint(
                 uri, configuration=snapshot
             )
-            and not signed_filename
+            and not signed_media
         ):
             raise HTTPException(
                 status_code=409,
                 detail="The selected Ava media URL has an invalid signature.",
             )
-        if signed_filename:
-            media_path = remote_pbx_media.media_path(signed_filename)
-            if not media_path.is_file():
-                raise HTTPException(status_code=409, detail="The selected outbound recording is missing from Ava.")
-            media_size = media_path.stat().st_size
-            if media_size > snapshot.upload_max_bytes:
-                raise HTTPException(
-                    status_code=409,
-                    detail="The selected outbound recording exceeds AAVA_VM_UPLOAD_MAX_BYTES.",
+        if signed_media:
+            signed_filename, expected_revision = signed_media
+            prompt_limit = remote_pbx_media.remote_prompt_max_bytes()
+            read_limit = min(snapshot.upload_max_bytes, prompt_limit)
+            try:
+                content = await _read_signed_media_before_deadline(
+                    signed_filename,
+                    expected_revision,
+                    max_bytes=read_limit,
+                    deadline=deadline,
                 )
-            if media_size > remote_pbx_media.remote_prompt_max_bytes():
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
+            except remote_pbx_media.MediaFileTooLargeError as exc:
+                if snapshot.upload_max_bytes <= prompt_limit:
+                    detail = (
+                        "The selected outbound recording exceeds "
+                        "AAVA_VM_UPLOAD_MAX_BYTES."
+                    )
+                else:
+                    detail = (
                         "The selected remote outbound prompt exceeds "
                         f"{remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS} seconds."
+                    )
+                raise HTTPException(
+                    status_code=409,
+                    detail=detail,
+                ) from exc
+            except remote_pbx_media.MediaReadWorkerBusyError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "Remote media verification is temporarily at capacity; "
+                        "retry Start."
                     ),
-                )
+                    headers={"Retry-After": "1"},
+                ) from exc
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The selected outbound recording is missing from Ava or is not a direct regular file.",
+                ) from exc
+            media_size = len(content)
             probe_timeout = max(10.0, (media_size / 8000.0) + 5.0)
-            probe_uri = remote_pbx_media.probe_media_uri_for_filename(
-                signed_filename,
-                lifetime_seconds=120,
-                configuration=snapshot,
-            )
         elif not uri.startswith(("sound:http://", "sound:https://")):
             raise HTTPException(
                 status_code=409,
@@ -726,10 +1398,26 @@ async def _assert_remote_media_available(
             )
         else:
             probe_timeout = float(remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS)
-            probe_uri = uri
         await _assert_http_media_module()
+        if signed_media:
+            await _probe_pbx_http_route(
+                deadline=deadline,
+                configuration=snapshot,
+                playback_timeout_seconds=probe_timeout,
+            )
+            remaining = (
+                remote_pbx_media.START_QUALIFICATION_TIMEOUT_SECONDS
+                if deadline is None
+                else _deadline_remaining(deadline)
+            )
+            if remaining <= 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote PBX media qualification exceeded its request deadline.",
+                )
+            # Replay the saved immutable URI; this may be a warm-cache hit.
         await _probe_http_media_on_pbx(
-            probe_uri, timeout_seconds=probe_timeout, deadline=deadline
+            uri, timeout_seconds=probe_timeout, deadline=deadline
         )
         return
 
@@ -1059,13 +1747,41 @@ def _ulaw_to_wav_bytes(ulaw_data: bytes) -> bytes:
     return buf.getvalue()
 
 def _read_media_ulaw(media_uri: str) -> bytes:
-    signed_filename = remote_pbx_media.signed_filename_from_uri(media_uri)
-    if signed_filename:
-        signed_path = remote_pbx_media.media_path(signed_filename)
-        if signed_path.is_file() and not signed_path.is_symlink():
-            with open(signed_path, "rb") as handle:
-                return handle.read()
-        raise HTTPException(status_code=404, detail="Media file not found on server")
+    try:
+        configuration = remote_pbx_media.media_configuration_snapshot()
+    except remote_pbx_media.RemoteMediaConfigurationError:
+        configuration = None
+    signed_media = remote_pbx_media.signed_media_from_uri(
+        media_uri, configuration=configuration
+    )
+    if signed_media:
+        signed_filename, expected_revision = signed_media
+        try:
+            content = remote_pbx_media.read_media_content(
+                signed_filename,
+                max_bytes=(
+                    configuration.upload_max_bytes
+                    if configuration is not None
+                    else _vm_upload_max_bytes()
+                ),
+            )
+        except remote_pbx_media.MediaFileTooLargeError as exc:
+            raise HTTPException(status_code=413, detail="Media file is too large") from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=404, detail="Media file not found on server"
+            ) from exc
+        if hashlib.sha256(content).hexdigest() != expected_revision:
+            raise HTTPException(
+                status_code=409,
+                detail="The selected outbound recording changed after its media URL was created.",
+            )
+        return content
+    if str(media_uri or "").strip().startswith(("sound:http://", "sound:https://")):
+        raise HTTPException(
+            status_code=409,
+            detail="The selected outbound recording has an invalid or obsolete signature.",
+        )
     base = _safe_ai_generated_basename(media_uri)
     ulaw_path = _find_media_ulaw_path(base)
     if ulaw_path:
@@ -1095,7 +1811,7 @@ def _recording_delivery(
     size_bytes: int,
     configuration: remote_pbx_media.MediaConfiguration,
 ) -> tuple[str, str]:
-    media_uri, delivery_mode = _delivery(filename, configuration)
+    delivery_mode = configuration.mode
     if (
         delivery_mode in {"shared", "http"}
         and size_bytes > remote_pbx_media.remote_prompt_max_bytes()
@@ -1112,7 +1828,27 @@ def _recording_delivery(
             status_code=413,
             detail="Recording exceeds AAVA_VM_UPLOAD_MAX_BYTES.",
         )
-    return media_uri, delivery_mode
+    revision = None
+    if delivery_mode == "http":
+        try:
+            revision = remote_pbx_media.media_content_revision(
+                filename,
+                max_bytes=min(
+                    configuration.upload_max_bytes,
+                    remote_pbx_media.remote_prompt_max_bytes(),
+                ),
+            )
+        except remote_pbx_media.MediaFileTooLargeError as exc:
+            raise HTTPException(
+                status_code=413,
+                detail="Recording exceeds the supported remote prompt size.",
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Recording changed or is not a direct regular file.",
+            ) from exc
+    return _delivery(filename, configuration, revision=revision)
 
 def _convert_upload_to_ulaw(data: bytes, ext: str) -> bytes:
     if not data:
@@ -1649,16 +2385,6 @@ async def set_campaign_status(
                 )
             campaign = await store.get_campaign(campaign_id)
             _validate_campaign_schedule_for_start(campaign)
-            stats = await store.campaign_stats(campaign_id)
-            lead_states = (stats or {}).get("lead_states") or {}
-            pending = int(lead_states.get("pending") or 0)
-            if pending <= 0:
-                canceled = int(lead_states.get("canceled") or 0)
-                completed = int(lead_states.get("completed") or 0)
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"No pending leads to dial (canceled={canceled}, completed={completed}). Recycle leads back to pending, then Start again.",
-                )
             if voicemail_drop_enabled(campaign.get("voicemail_drop_enabled")):
                 media_uri = (campaign.get("voicemail_drop_media_uri") or "").strip()
                 if not media_uri:
@@ -1699,6 +2425,10 @@ async def set_campaign_status(
                 "run_end_at_utc": campaign.get("run_end_at_utc"),
                 "daily_window_start_local": campaign.get("daily_window_start_local"),
                 "daily_window_end_local": campaign.get("daily_window_end_local"),
+                "max_concurrent": campaign.get("max_concurrent"),
+                "min_interval_seconds_between_calls": campaign.get(
+                    "min_interval_seconds_between_calls"
+                ),
             }
         if requester_disconnected.is_set():
             raise HTTPException(

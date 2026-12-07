@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import os
 import re
+import secrets
+import stat
+import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,10 +22,16 @@ from dotenv import dotenv_values
 MEDIA_ROOT = Path("/mnt/asterisk_media/ai-generated")
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9_.-]+\.ulaw$", re.IGNORECASE)
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+_PROBE_NONCE = re.compile(r"^[0-9a-f]{16}$")
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "starter_asterisk"}
 _PROBE_SCOPE = "probe"
 _MAX_PROBE_LIFETIME_SECONDS = 300
 _MAX_CONFIGURED_UPLOAD_BYTES = 1024 * 1024 * 1024
+_MEDIA_READ_WORKER_LIMIT = 4
+_MEDIA_READ_WORKER_TIMEOUT_SECONDS = 10.0
+_media_read_worker_lock = threading.Lock()
+_media_read_workers = 0
+_media_read_reapers: set[asyncio.Task] = set()
 # The Engine waits 30 seconds for voicemail playback completion. Leave ten
 # seconds for the PBX to fetch and begin HTTP media before that live boundary.
 REMOTE_PROMPT_MAX_SECONDS = 20
@@ -30,6 +41,14 @@ START_QUALIFICATION_CLEANUP_RESERVE_SECONDS = 10
 
 class RemoteMediaConfigurationError(ValueError):
     """The selected remote-media mode is incomplete or inconsistent."""
+
+
+class MediaFileTooLargeError(OSError):
+    """The selected media file exceeds the caller's bounded read limit."""
+
+
+class MediaReadWorkerBusyError(OSError):
+    """All isolated media readers are occupied by earlier filesystem reads."""
 
 
 @dataclass(frozen=True)
@@ -96,6 +115,271 @@ def validate_filename(filename: str) -> str:
 
 def media_path(filename: str) -> Path:
     return MEDIA_ROOT / validate_filename(filename)
+
+
+def validate_revision(revision: str) -> str:
+    candidate = str(revision or "")
+    if not _SHA256_HEX.fullmatch(candidate):
+        raise ValueError("Invalid outbound media revision")
+    return candidate
+
+
+def media_content_revision(filename: str, *, max_bytes: int) -> str:
+    """Hash one direct regular media file without following or racing a link."""
+    path = media_path(filename)
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
+        opened_before = os.fstat(descriptor)
+        linked_before = os.stat(path, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(opened_before.st_mode)
+            or not stat.S_ISREG(linked_before.st_mode)
+            or (opened_before.st_dev, opened_before.st_ino)
+            != (linked_before.st_dev, linked_before.st_ino)
+        ):
+            raise OSError("media path is not the expected direct regular file")
+        if opened_before.st_size > max_bytes:
+            raise MediaFileTooLargeError("media file exceeds the revision limit")
+        digest = hashlib.sha256()
+        remaining = max_bytes + 1
+        bytes_read = 0
+        while remaining > 0:
+            chunk = os.read(descriptor, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            bytes_read += len(chunk)
+            remaining -= len(chunk)
+        if bytes_read > max_bytes:
+            raise MediaFileTooLargeError("media file exceeds the revision limit")
+        opened_after = os.fstat(descriptor)
+        linked_after = os.stat(path, follow_symlinks=False)
+        before_identity = (
+            opened_before.st_dev,
+            opened_before.st_ino,
+            opened_before.st_size,
+            opened_before.st_mtime_ns,
+            opened_before.st_ctime_ns,
+        )
+        after_identity = (
+            opened_after.st_dev,
+            opened_after.st_ino,
+            opened_after.st_size,
+            opened_after.st_mtime_ns,
+            opened_after.st_ctime_ns,
+        )
+        linked_identity = (
+            linked_after.st_dev,
+            linked_after.st_ino,
+            linked_after.st_size,
+            linked_after.st_mtime_ns,
+            linked_after.st_ctime_ns,
+        )
+        if before_identity != after_identity or after_identity != linked_identity:
+            raise OSError("media file changed while its revision was computed")
+        return digest.hexdigest()
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def read_media_content(filename: str, *, max_bytes: int) -> bytes:
+    """Read one direct regular media file while proving its identity stayed fixed."""
+    if max_bytes < 1:
+        raise ValueError("Media read limit must be positive")
+    path = media_path(filename)
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
+        opened_before = os.fstat(descriptor)
+        linked_before = os.stat(path, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(opened_before.st_mode)
+            or not stat.S_ISREG(linked_before.st_mode)
+            or (opened_before.st_dev, opened_before.st_ino)
+            != (linked_before.st_dev, linked_before.st_ino)
+        ):
+            raise OSError("media path is not the expected direct regular file")
+        if opened_before.st_size > max_bytes:
+            raise MediaFileTooLargeError("media file exceeds the bounded read limit")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        bytes_read = 0
+        while remaining > 0:
+            chunk = os.read(descriptor, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            bytes_read += len(chunk)
+            remaining -= len(chunk)
+        if bytes_read > max_bytes:
+            raise MediaFileTooLargeError("media file exceeds the bounded read limit")
+        opened_after = os.fstat(descriptor)
+        linked_after = os.stat(path, follow_symlinks=False)
+        before_identity = (
+            opened_before.st_dev,
+            opened_before.st_ino,
+            opened_before.st_size,
+            opened_before.st_mtime_ns,
+            opened_before.st_ctime_ns,
+        )
+        after_identity = (
+            opened_after.st_dev,
+            opened_after.st_ino,
+            opened_after.st_size,
+            opened_after.st_mtime_ns,
+            opened_after.st_ctime_ns,
+        )
+        linked_identity = (
+            linked_after.st_dev,
+            linked_after.st_ino,
+            linked_after.st_size,
+            linked_after.st_mtime_ns,
+            linked_after.st_ctime_ns,
+        )
+        if before_identity != after_identity or after_identity != linked_identity:
+            raise OSError("media file changed while it was being read")
+        return b"".join(chunks)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _claim_media_read_worker() -> bool:
+    global _media_read_workers
+    with _media_read_worker_lock:
+        if _media_read_workers >= _MEDIA_READ_WORKER_LIMIT:
+            return False
+        _media_read_workers += 1
+        return True
+
+
+def _release_media_read_worker() -> None:
+    global _media_read_workers
+    with _media_read_worker_lock:
+        _media_read_workers = max(0, _media_read_workers - 1)
+
+
+async def _reap_media_read_worker(process: asyncio.subprocess.Process) -> None:
+    # A cancelled communicate() can leave stdout paused above the transport
+    # high-water mark. Release capacity only after successful drain/reap; an
+    # unexpected cleanup error must not advertise a still-owned slot as free.
+    await process.communicate()
+    _release_media_read_worker()
+
+
+def _retain_reader_reaper(coroutine) -> asyncio.Task:
+    task = asyncio.create_task(coroutine)
+    _media_read_reapers.add(task)
+    def finished(result: asyncio.Task) -> None:
+        _media_read_reapers.discard(result)
+        if not result.cancelled():
+            result.exception()
+    task.add_done_callback(finished)
+    return task
+
+
+async def _settle_reader_creation(creation: asyncio.Task) -> None:
+    try:
+        process = await creation
+    except BaseException:
+        _release_media_read_worker()
+        raise
+    try:
+        if process.returncode is None:
+            process.kill()
+    except ProcessLookupError:
+        pass
+    finally:
+        await _reap_media_read_worker(process)
+
+
+async def read_media_content_isolated(
+    filename: str,
+    revision: str,
+    *,
+    max_bytes: int,
+    timeout_seconds: float = _MEDIA_READ_WORKER_TIMEOUT_SECONDS,
+    slot_timeout_seconds: float = 1.0,
+) -> bytes:
+    """Read one prompt in a killable process, outside the shared thread pool."""
+    name = validate_filename(filename)
+    content_revision = validate_revision(revision)
+    limit = int(max_bytes)
+    if limit < 1:
+        raise ValueError("Media read limit must be positive")
+    loop = asyncio.get_running_loop()
+    slot_deadline = loop.time() + max(0.01, float(slot_timeout_seconds))
+    while not _claim_media_read_worker():
+        remaining = slot_deadline - loop.time()
+        if remaining <= 0:
+            raise MediaReadWorkerBusyError("Isolated media readers are busy")
+        await asyncio.sleep(min(0.01, remaining))
+
+    process: asyncio.subprocess.Process | None = None
+    release_slot = True
+    try:
+        creation = asyncio.create_task(asyncio.create_subprocess_exec(
+            sys.executable,
+            str(Path(__file__).with_name("remote_pbx_media_worker.py")),
+            str(MEDIA_ROOT),
+            name,
+            content_revision,
+            str(limit),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        ))
+        try:
+            process = await asyncio.shield(creation)
+        except BaseException:
+            release_slot = False
+            _retain_reader_reaper(_settle_reader_creation(creation))
+            raise
+        try:
+            output, _stderr = await asyncio.wait_for(
+                process.communicate(), timeout=max(0.1, float(timeout_seconds))
+            )
+        except BaseException:
+            # Exit notification can precede stdout EOF. The reaper owns the
+            # slot until pipes are drained, including an already-exited child.
+            release_slot = False
+            try:
+                if process.returncode is None:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+            finally:
+                reaper = _retain_reader_reaper(_reap_media_read_worker(process))
+            try:
+                await asyncio.wait_for(asyncio.shield(reaper), timeout=0.5)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+            raise
+
+        if process.returncode == 3:
+            raise MediaFileTooLargeError("media file exceeds the bounded read limit")
+        if process.returncode != 0:
+            raise OSError("isolated media read failed")
+        if len(output) > limit or hashlib.sha256(output).hexdigest() != content_revision:
+            raise OSError("isolated media read returned unexpected content")
+        return output
+    finally:
+        if release_slot:
+            _release_media_read_worker()
 
 
 def upload_max_bytes() -> int:
@@ -175,6 +459,10 @@ def _normalize_http_configuration(raw_base: str, key: str) -> tuple[str, str]:
         raise RemoteMediaConfigurationError(
             "AAVA_PBX_MEDIA_SIGNING_KEY must contain at least 32 characters."
         )
+    if any(character in raw_base for character in ("\r", "\n")):
+        raise RemoteMediaConfigurationError(
+            "AAVA_PBX_MEDIA_BASE_URL contains characters unsupported by the PBX route check."
+        )
 
     try:
         parsed = urlsplit(raw_base)
@@ -191,6 +479,10 @@ def _normalize_http_configuration(raw_base: str, key: str) -> tuple[str, str]:
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise RemoteMediaConfigurationError(
             "AAVA_PBX_MEDIA_BASE_URL must not contain credentials, query text, or a fragment."
+        )
+    if any(character in parsed.netloc for character in (",", "(", ")")):
+        raise RemoteMediaConfigurationError(
+            "AAVA_PBX_MEDIA_BASE_URL contains an invalid host."
         )
     path = parsed.path.rstrip("/")
     if not path:
@@ -215,18 +507,17 @@ def _http_configuration(
 def signature_for(
     filename: str,
     *,
-    expires: int | None = None,
-    scope: str | None = None,
+    revision: str | None = None,
     configuration: MediaConfiguration | None = None,
 ) -> str:
     name = validate_filename(filename)
-    _base, key = _http_configuration(configuration)
-    if expires is None and scope is None:
-        payload = name
-    elif expires is not None and scope == _PROBE_SCOPE:
-        payload = f"{scope}\n{int(expires)}\n{name}"
-    else:
-        raise ValueError("Invalid media signature scope")
+    snapshot = configuration or media_configuration_snapshot()
+    _base, key = _http_configuration(snapshot)
+    content_revision = validate_revision(
+        revision
+        or media_content_revision(filename, max_bytes=snapshot.upload_max_bytes)
+    )
+    payload = f"{name}\n{content_revision}"
     return hmac.new(
         key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
     ).hexdigest()
@@ -236,62 +527,97 @@ def signature_matches(
     filename: str,
     supplied: str,
     *,
-    expires: int | str | None = None,
-    scope: str | None = None,
+    revision: str | None = None,
     configuration: MediaConfiguration | None = None,
 ) -> bool:
     candidate = str(supplied or "")
     if not _SHA256_HEX.fullmatch(candidate):
         return False
     try:
-        parsed_expires = int(expires) if expires is not None else None
-        if parsed_expires is not None or scope is not None:
-            now = int(time.time())
-            if (
-                scope != _PROBE_SCOPE
-                or parsed_expires is None
-                or parsed_expires < now
-                or parsed_expires > now + _MAX_PROBE_LIFETIME_SECONDS
-            ):
-                return False
+        content_revision = validate_revision(str(revision or ""))
         expected = signature_for(
             filename,
-            expires=parsed_expires,
-            scope=scope,
+            revision=content_revision,
             configuration=configuration,
         )
+    except (OSError, RemoteMediaConfigurationError, TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected, candidate)
+
+
+def pbx_route_probe(
+    *,
+    lifetime_seconds: int = 120,
+    configuration: MediaConfiguration | None = None,
+) -> tuple[str, str]:
+    """Build a short-lived text probe that bypasses Asterisk's media cache."""
+    snapshot = configuration or media_configuration_snapshot()
+    base, key = _http_configuration(snapshot)
+    lifetime = max(1, min(int(lifetime_seconds), _MAX_PROBE_LIFETIME_SECONDS))
+    expires = int(time.time()) + lifetime
+    nonce = secrets.token_hex(8)
+    payload = f"{_PROBE_SCOPE}\n{expires}\n{nonce}"
+    signature = hmac.new(
+        key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    parsed = urlsplit(base)
+    probe_path = quote(
+        f"{parsed.path.rstrip('/')}/{_PROBE_SCOPE}/{expires}/{nonce}",
+        safe="/%:@!$&'*+-._~;=",
+    )
+    url = urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            probe_path,
+            urlencode({"signature": signature}),
+            "",
+        )
+    )
+    return url, pbx_route_probe_marker(nonce)
+
+
+def pbx_route_probe_marker(nonce: str) -> str:
+    candidate = str(nonce or "")
+    if not _PROBE_NONCE.fullmatch(candidate):
+        raise ValueError("Invalid PBX route probe nonce")
+    # One key/value field survives both ordinary CURL output and Asterisk's
+    # global hashcompat transformation without changing a PBX-wide option.
+    return f"aava_pbx_route={candidate}"
+
+
+def pbx_route_probe_matches(
+    expires: int | str,
+    nonce: str,
+    supplied: str,
+    *,
+    configuration: MediaConfiguration | None = None,
+) -> bool:
+    candidate = str(supplied or "")
+    nonce_value = str(nonce or "")
+    if not _SHA256_HEX.fullmatch(candidate) or not _PROBE_NONCE.fullmatch(nonce_value):
+        return False
+    try:
+        expiry = int(expires)
+        now = int(time.time())
+        if expiry < now or expiry > now + _MAX_PROBE_LIFETIME_SECONDS:
+            return False
+        snapshot = configuration or media_configuration_snapshot()
+        _base, key = _http_configuration(snapshot)
+        payload = f"{_PROBE_SCOPE}\n{expiry}\n{nonce_value}"
+        expected = hmac.new(
+            key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
     except (RemoteMediaConfigurationError, TypeError, ValueError):
         return False
     return hmac.compare_digest(expected, candidate)
 
 
-def probe_media_uri_for_filename(
+def media_delivery_for_filename(
     filename: str,
     *,
-    lifetime_seconds: int = 120,
+    revision: str | None = None,
     configuration: MediaConfiguration | None = None,
-) -> str:
-    """Build a short-lived URI used only by the no-call PBX playback probe."""
-    name = validate_filename(filename)
-    base, key = _http_configuration(configuration)
-    lifetime = max(1, min(int(lifetime_seconds), _MAX_PROBE_LIFETIME_SECONDS))
-    expires = int(time.time()) + lifetime
-    payload = f"{_PROBE_SCOPE}\n{expires}\n{name}"
-    signature = hmac.new(
-        key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
-    query = urlencode(
-        {
-            "scope": _PROBE_SCOPE,
-            "expires": str(expires),
-            "signature": signature,
-        }
-    )
-    return f"sound:{base}/{quote(name, safe='')}?{query}"
-
-
-def media_delivery_for_filename(
-    filename: str, *, configuration: MediaConfiguration | None = None
 ) -> tuple[str, str]:
     """Build an Asterisk URI and return the mode used to build it."""
     name = validate_filename(filename)
@@ -301,10 +627,20 @@ def media_delivery_for_filename(
         return f"sound:ai-generated/{name[:-5]}", mode
     if mode == "http":
         base, key = _http_configuration(snapshot)
+        content_revision = validate_revision(
+            revision
+            or media_content_revision(name, max_bytes=snapshot.upload_max_bytes)
+        )
         signature = hmac.new(
-            key.encode("utf-8"), name.encode("utf-8"), hashlib.sha256
+            key.encode("utf-8"),
+            f"{name}\n{content_revision}".encode("utf-8"),
+            hashlib.sha256,
         ).hexdigest()
-        return f"sound:{base}/{quote(name, safe='')}?signature={signature}", mode
+        query = urlencode({"signature": signature})
+        return (
+            f"sound:{base}/{content_revision}/{quote(name, safe='')}?{query}",
+            mode,
+        )
     raise RemoteMediaConfigurationError(
         "Remote PBX media delivery is not configured. Set AAVA_REMOTE_MEDIA_MODE "
         "to 'shared' or 'http' before uploading or starting a campaign."
@@ -317,13 +653,12 @@ def media_uri_for_filename(filename: str) -> str:
     return uri
 
 
-def signed_filename_from_uri(
+def signed_media_from_uri(
     media_uri: str,
     *,
-    allow_probe: bool = True,
     configuration: MediaConfiguration | None = None,
-) -> str | None:
-    """Return the local filename when *media_uri* is one of our signed URLs."""
+) -> tuple[str, str] | None:
+    """Return the filename and content revision for one signed Ava media URL."""
     uri = str(media_uri or "").strip()
     if not uri.startswith("sound:"):
         return None
@@ -340,27 +675,40 @@ def signed_filename_from_uri(
         return None
     configured = urlsplit(base)
     suffix = parsed.path[len(configured.path.rstrip("/") + "/") :]
-    if "/" in suffix:
+    segments = suffix.split("/")
+    if len(segments) == 2:
+        revision = segments[0]
+        name = unquote(segments[1])
+    else:
         return None
-    name = unquote(suffix)
     query = parse_qs(parsed.query, keep_blank_values=True)
-    probe_signature = set(query) != {"signature"}
-    allowed = {"signature"} if not probe_signature else {
-        "signature", "scope", "expires"
-    }
-    if set(query) != allowed or any(len(values) != 1 for values in query.values()):
+    if set(query) != {"signature"} or len(query["signature"]) != 1:
         return None
-    if probe_signature and not allow_probe:
+    try:
+        content_revision = validate_revision(revision)
+        name = validate_filename(name)
+    except ValueError:
         return None
     if not signature_matches(
         name,
         query["signature"][0],
-        expires=query.get("expires", [None])[0],
-        scope=query.get("scope", [None])[0],
+        revision=content_revision,
         configuration=snapshot,
     ):
         return None
-    return validate_filename(name)
+    return name, content_revision
+
+
+def signed_filename_from_uri(
+    media_uri: str,
+    *,
+    configuration: MediaConfiguration | None = None,
+) -> str | None:
+    """Return the local filename when *media_uri* is one of our signed URLs."""
+    signed = signed_media_from_uri(
+        media_uri, configuration=configuration
+    )
+    return signed[0] if signed else None
 
 
 def uri_targets_media_endpoint(
