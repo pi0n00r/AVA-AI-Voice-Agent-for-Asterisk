@@ -2349,7 +2349,7 @@ async def test_remote_shared_campaign_gate_plays_exact_sound_uri(media_env, monk
     )
 
     assert observed[0][0] == "sound:ai-generated/outbound-consent-fixture"
-    assert observed[0][1] == pytest.approx(10.0)
+    assert observed[0][1] == pytest.approx(remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS + 5.0)
 
     (media_env / "outbound-consent-fixture.ulaw").unlink()
     with pytest.raises(HTTPException, match="missing from Ava"):
@@ -3098,3 +3098,29 @@ async def test_fetch_failure_classifies_missing_vs_transient(media_env, monkeypa
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://ava.invalid") as client:
         response = await client.get(parsed.path + "?" + parsed.query)
     assert response.status_code == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,enabled,default", [
+    ("consent_media_uri", "consent_enabled", outbound.DEFAULT_CONSENT_MEDIA_URI),
+    ("voicemail_drop_media_uri", "voicemail_drop_enabled", outbound.DEFAULT_VOICEMAIL_MEDIA_URI),
+])
+@pytest.mark.parametrize("selection", ["empty", "builtin", "explicit"])
+async def test_create_qualifies_ui_default_but_preserves_explicit_media(media_env, monkeypatch, field, enabled, default, selection):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    monkeypatch.setenv("ASTERISK_HOST", "pbx.example.invalid")
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv("AAVA_PBX_MEDIA_BASE_URL", "http://ava.example.invalid:3003/api/pbx-media")
+    monkeypatch.setenv("AAVA_PBX_MEDIA_SIGNING_KEY", "fixture-signing-key-with-at-least-32-bytes")
+    media_env.mkdir()
+    name = default.rsplit("/", 1)[-1] + ".ulaw"
+    (media_env / name).write_bytes(b"default-prompt")
+    explicit = remote_pbx_media.media_uri_for_filename(name)
+    supplied = {"empty": "", "builtin": default, "explicit": explicit}[selection]
+    store = SimpleNamespace(create_campaign=AsyncMock(side_effect=lambda data: {"id": "fixture", **data}))
+    monkeypatch.setattr(outbound, "_get_outbound_store", lambda: store)
+    await outbound.create_campaign(outbound.CampaignCreateRequest(name="Fixture", **{enabled: True, field: supplied}))
+    written = store.create_campaign.await_args.args[0][field]
+    assert written == explicit
+    assert written.startswith("sound:http://")

@@ -998,7 +998,7 @@ class OutboundStore:
                           AND a.rowid = (
                               SELECT latest.rowid FROM outbound_attempts latest
                               WHERE latest.lead_id=l.id
-                              ORDER BY latest.started_at_utc DESC, latest.rowid DESC LIMIT 1
+                              ORDER BY latest.rowid DESC LIMIT 1
                           )
                         """
                     ).fetchall()
@@ -1432,7 +1432,8 @@ class OutboundStore:
                             attempt["dialing_started_at_utc"] is not None
                             or attempt["ari_channel_id"] is not None
                             or (
-                                lead is not None
+                                not owns_attempt_lease
+                                and lead is not None
                                 and str(lead["last_attempt_at_utc"] or "")
                                 == str(attempt["started_at_utc"] or "")
                             )

@@ -1061,7 +1061,8 @@ class ARIClient:
                 "Failed to set channel variable",
                 channel_id=channel_id,
                 variable=variable,
-                exc_info=True,
+                # Transport exceptions may embed credential-bearing media URIs.
+                # The indeterminate result is sufficient; omit exception text.
             )
             return (None, None)
 

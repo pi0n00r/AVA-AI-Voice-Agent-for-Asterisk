@@ -1603,3 +1603,12 @@ def test_sqlite_snapshot_validates_and_publishes_private_copy(tmp_path, monkeypa
         assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
         assert db.execute('select value from state').fetchone() == ('preserved',)
     assert not destination.with_name(destination.name + '.tmp').exists()
+
+
+def test_latest_release_and_cli_assets_use_the_same_maintained_repository():
+    from pathlib import Path
+    script = (Path(__file__).resolve().parents[1] / "scripts/update-recover.sh").read_text()
+    resolver = script.split("resolve_latest_release() {", 1)[1].split("\n}", 1)[0]
+    assert "api.github.com/repos/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/releases/latest" in resolver
+    assert "hkjarral" not in resolver
+    assert "github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/releases/download/" in script

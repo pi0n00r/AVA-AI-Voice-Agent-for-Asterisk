@@ -1496,23 +1496,15 @@ async def _assert_remote_media_available(
     ):
         probe_timeout = float(remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS)
         if uri.startswith("sound:ai-generated/"):
-            base = _safe_ai_generated_basename(uri)
-            media_path = _find_media_ulaw_path(base)
-            if not media_path:
-                raise HTTPException(
-                    status_code=409,
-                    detail="The selected outbound recording is missing from Ava.",
-                )
-            media_size = os.path.getsize(media_path)
-            if media_size > remote_pbx_media.remote_prompt_max_bytes():
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "The selected remote outbound prompt exceeds "
-                        f"{remote_pbx_media.REMOTE_PROMPT_MAX_SECONDS} seconds."
-                    ),
-                )
-            probe_timeout = max(10.0, (media_size / 8000.0) + 5.0)
+            # Discovery and validation belong in the bounded child too; shared
+            # mounts can stall even on stat(). Playback finishes via its event.
+            limit = deadline or (asyncio.get_running_loop().time()
+                                 + remote_pbx_media.START_QUALIFICATION_TIMEOUT_SECONDS)
+            revisions = await _media_content_revisions_before_deadline([uri], limit, snapshot)
+            if uri not in revisions:
+                raise HTTPException(409, "The selected outbound recording is missing from Ava.")
+            probe_timeout += 5.0
+
         await _probe_http_media_on_pbx(
             uri, timeout_seconds=probe_timeout, deadline=deadline
         )
@@ -2345,11 +2337,11 @@ async def create_campaign(req: CampaignCreateRequest):
     if any(has_markers(payload.get(field)) for field in _CAMPAIGN_MEDIA):
         raise HTTPException(400, "Enter a complete media URI for a new campaign.")
     try:
-        if payload.get("voicemail_drop_enabled") and not (payload.get("voicemail_drop_media_uri") or "").strip():
+        if payload.get("voicemail_drop_enabled") and (payload.get("voicemail_drop_media_uri") or "").strip() in {"", DEFAULT_VOICEMAIL_MEDIA_URI}:
             default_uri = _qualified_default_media_uri(DEFAULT_VOICEMAIL_MEDIA_URI)
             if default_uri:
                 payload["voicemail_drop_media_uri"] = default_uri
-        if payload.get("consent_enabled") and not (payload.get("consent_media_uri") or "").strip():
+        if payload.get("consent_enabled") and (payload.get("consent_media_uri") or "").strip() in {"", DEFAULT_CONSENT_MEDIA_URI}:
             default_uri = _qualified_default_media_uri(DEFAULT_CONSENT_MEDIA_URI)
             if default_uri:
                 payload["consent_media_uri"] = default_uri

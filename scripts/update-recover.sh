@@ -1274,10 +1274,10 @@ prompt_local_changes_if_needed() {
 resolve_latest_release() {
   local latest=""
   if command -v curl >/dev/null 2>&1; then
-    latest="$(curl -fsSL --connect-timeout 20 --max-time 300 --retry 3 https://api.github.com/repos/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases/latest \
+    latest="$(curl -fsSL --connect-timeout 20 --max-time 300 --retry 3 https://api.github.com/repos/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/releases/latest \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   elif command -v wget >/dev/null 2>&1; then
-    latest="$(wget -q --timeout=60 --tries=3 -O- https://api.github.com/repos/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases/latest \
+    latest="$(wget -q --timeout=60 --tries=3 -O- https://api.github.com/repos/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/releases/latest \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   else
     die "curl or wget is required to resolve --ref latest"

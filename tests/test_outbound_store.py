@@ -1550,3 +1550,27 @@ async def test_start_media_wait_does_not_hold_sqlite_writer_lock(tmp_path, monke
         release.set()
         await asyncio.wait_for(task, 2)
     assert cleaned.is_set()
+
+
+@pytest.mark.asyncio
+async def test_token_owned_preparation_release_ignores_colliding_old_dial_timestamp(tmp_path, monkeypatch):
+    store, campaign, lead, attempt = await _review_attempt_fixture(tmp_path, monkeypatch)
+    with sqlite3.connect(store._db_path) as conn:
+        conn.execute("UPDATE outbound_leads SET last_attempt_at_utc=(SELECT started_at_utc FROM outbound_attempts WHERE id=?) WHERE id=?", (attempt, lead["id"]))
+    assert await store.release_leased_lead(lead["id"], attempt_id=attempt, expected_lease_token=lead["lease_token"])
+    assert (await store.list_leads(campaign["id"]))["leads"][0]["state"] == "pending"
+    assert await store.get_active_attempt_runtime_context(attempt) is None
+
+
+@pytest.mark.asyncio
+async def test_terminal_recovery_does_not_override_newer_attempt_after_clock_rollback(tmp_path, monkeypatch):
+    store, campaign, lead, attempt = await _review_attempt_fixture(tmp_path, monkeypatch)
+    assert await store.mark_lead_dialing(lead["id"], attempt_id=attempt)
+    await store.finish_attempt(attempt, outcome="consent_denied")
+    current = "later-insertion-after-clock-rollback"
+    with sqlite3.connect(store._db_path) as conn:
+        conn.execute("INSERT INTO outbound_attempts (id,campaign_id,lead_id,started_at_utc,context) VALUES (?,?,?,'2000-01-01T00:00:00+00:00','chosen')", (current, campaign["id"], lead["id"]))
+    result = await store.cleanup_stale_attempts_and_leads(exclude_attempt_ids=[current])
+    assert result["leads_repaired"] == 0
+    assert (await store.list_leads(campaign["id"]))["leads"][0]["state"] == "dialing"
+    assert await store.get_active_attempt_runtime_context(current) is not None

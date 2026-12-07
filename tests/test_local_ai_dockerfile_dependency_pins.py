@@ -118,15 +118,20 @@ def test_published_gpu_image_includes_kokoro_and_verifies_cuda_package() -> None
     workflow = (
         REPO_ROOT / ".github" / "workflows" / "publish-containers.yml"
     ).read_text(encoding="utf-8")
-    gpu_builds = workflow.split("INCLUDE_VOSK=false")[1:]
-
-    assert len(gpu_builds) == 2
-    assert all(
-        "INCLUDE_KOKORO=true"
-        in build.split("INCLUDE_KROKO_EMBEDDED=false")[0]
-        for build in gpu_builds
-    )
-    assert "INCLUDE_KOKORO=false" not in workflow
+    import yaml
+    jobs = yaml.safe_load(workflow)["jobs"]
+    matrix = jobs["publish"]["strategy"]["matrix"]["include"]
+    gpu = [entry for entry in matrix if entry["name"] == "ava-local-ai-gpu"]
+    assert len(gpu) == 1
+    assert gpu[0]["file"] == "local_ai_server/Dockerfile.gpu.overlay"
+    gpu_only = [step for step in jobs["publish-local-ai-gpu"]["steps"]
+                if str(step.get("uses", "")).startswith("docker/build-push-action@")]
+    assert len(gpu_only) == 1
+    assert gpu_only[0]["with"]["file"] == gpu[0]["file"]
+    overlay = (REPO_ROOT / gpu[0]["file"]).read_text(encoding="utf-8")
+    assert re.search(r"^FROM ghcr.io/pi0n00r/ava-local-ai-gpu@sha256:[0-9a-f]{64}$", overlay, re.MULTILINE)
+    assert "from kokoro import KPipeline" in overlay
+    assert "assert torch.version.cuda" in overlay
 
     dockerfile = (LOCAL_AI_ROOT / "Dockerfile.gpu").read_text(encoding="utf-8")
     assert dockerfile.count("ARG INCLUDE_KOKORO=true") == 2

@@ -195,3 +195,18 @@ async def test_media_client_logs_never_expose_signed_query_or_echoed_error(monke
     assert log.mock_calls
     assert signature not in repr(log.mock_calls)
     assert not any(call.kwargs.get("exc_info") for call in log.mock_calls)
+
+
+@pytest.mark.asyncio
+async def test_variable_result_omits_escaped_exception_with_signed_media(monkeypatch):
+    from unittest.mock import Mock, AsyncMock
+    import src.ari_client as module
+    secret = "sound:http://fixture.invalid/prompt?signature=private-token"
+    client = _client({})
+    client.send_command = AsyncMock(side_effect=RuntimeError(secret))
+    log = Mock()
+    monkeypatch.setattr(module, "logger", log)
+    assert await client.set_channel_var_result("chan", "AAVA_CONSENT_PLAYBACK", secret) == (None, None)
+    log.error.assert_called_once()
+    assert "private-token" not in str(log.mock_calls)
+    assert not log.error.call_args.kwargs.get("exc_info")
