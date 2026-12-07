@@ -35,10 +35,22 @@ def _sync_directory(root: Path) -> None:
         os.close(fd)
 
 
+def durable_makedirs(root: Path, *, mode: int = 0o700) -> None:
+    """Publish each new directory entry durably before dependent remote effects."""
+    missing = []
+    parent = root
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=mode, exist_ok=True)
+        _sync_directory(directory.parent)
+
+
 @contextmanager
 def _directory_lock(root: Path | None = None):
     root = root if root is not None else _root()
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    durable_makedirs(root)
     fd = os.open(root / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -64,26 +76,35 @@ def _write(path: Path, data: dict) -> None:
 class Ownership:
     def __init__(self, path: Path, fd: int, data: dict):
         self.path, self.fd, self.data = path, fd, data
+        self._pending_settlements: dict[str, str] = {}
 
     def save(self) -> None:
         _write(self.path, self.data)
 
     def creating(self, resource: str) -> None:
         self.data["uncertain"] = sorted(set(self.data["uncertain"]) | {resource})
-        for key in ("delete_ack", "refused"):
+        for key in ("delete_ack", "refused", "terminal"):
             self.data[key] = [r for r in self.data.get(key, []) if r != resource]
         self.save()
 
     def settled(self, resource: str, *, evidence: str) -> None:
-        if evidence not in {"delete_ack", "refused"}:
+        if evidence not in {"delete_ack", "refused", "terminal"}:
             raise ValueError("invalid probe settlement evidence")
-        # Keep the resource owned until a separate absence read succeeds.
-        data = {**self.data,
-            evidence: sorted(set(self.data.get(evidence, [])) | {resource}),
-            "uncertain": [r for r in self.data["uncertain"] if r != resource],
-        }
+        # Retain positive evidence even if the first fsync fails. The held owner
+        # retries it before relinquishing custody; a crash still fails closed.
+        self._pending_settlements[resource] = evidence
+        self.flush_settlements()
+
+    def flush_settlements(self) -> None:
+        if not self._pending_settlements:
+            return
+        data = dict(self.data)
+        for resource, evidence in self._pending_settlements.items():
+            data[evidence] = sorted(set(data.get(evidence, [])) | {resource})
+            data["uncertain"] = [r for r in data["uncertain"] if r != resource]
         _write(self.path, data)
         self.data = data
+        self._pending_settlements.clear()
 
     def created(self, resource: str) -> None:
         self.data["uncertain"] = [r for r in self.data["uncertain"] if r != resource]
@@ -94,12 +115,13 @@ class Ownership:
         self.save()
 
     def finish(self, remaining: set[str], uncertain: set[str]) -> None:
-        self.data["resources"] = sorted(remaining)
-        self.data["uncertain"] = sorted(uncertain & remaining)
-        for key in ("delete_ack", "refused"):
-            self.data[key] = sorted(set(self.data.get(key, [])) & remaining)
-        self.data["phase"] = "cleanup"
         try:
+            self.flush_settlements()
+            self.data["resources"] = sorted(remaining)
+            self.data["uncertain"] = sorted(uncertain & remaining)
+            for key in ("delete_ack", "refused", "terminal"):
+                self.data[key] = sorted(set(self.data.get(key, [])) & remaining)
+            self.data["phase"] = "cleanup"
             with _directory_lock(self.path.parent) as root:
                 if remaining:
                     self.save()
@@ -166,7 +188,7 @@ def _read_record(path: Path) -> dict:
             and all(isinstance(r, str) for r in data.get(key, []))
             and set(data.get(key, [])) <= set(resources)
             and not set(data.get(key, [])).intersection(uncertain)
-            for key in ("delete_ack", "refused")
+            for key in ("delete_ack", "refused", "terminal")
         )
     )
     if valid and application is not None:

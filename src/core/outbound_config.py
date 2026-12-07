@@ -1,5 +1,8 @@
 """Shared interpretation of persisted outbound campaign settings."""
 
+import hashlib
+import json
+
 from typing import Any, Mapping, Optional
 
 
@@ -46,3 +49,22 @@ def validate_voicemail_recording(campaign: Mapping[str, Any]) -> None:
         campaign.get("voicemail_drop_media_uri") or ""
     ).strip():
         raise ValueError(VOICEMAIL_RECORDING_REQUIRED)
+
+
+def campaign_media_revision(campaign: Mapping[str, Any]) -> str:
+    """Bind each attempt to the media and consent contract qualified at Start."""
+    consent = consent_gate_enabled(campaign.get("consent_enabled"))
+    voicemail = voicemail_drop_enabled(campaign.get("voicemail_drop_enabled"))
+    contract = {
+        "consent": consent, "voicemail": voicemail,
+        "consent_uri": str(campaign.get("consent_media_uri") or "").strip() if consent else "",
+        "voicemail_uri": str(campaign.get("voicemail_drop_media_uri") or "").strip() if voicemail else "",
+        "consent_timeout": campaign.get("consent_timeout_seconds") if consent else None,
+    }
+    return hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
+
+
+def validate_outbound_recordings(campaign: Mapping[str, Any]) -> None:
+    validate_voicemail_recording(campaign)
+    if consent_gate_enabled(campaign.get("consent_enabled")) and not str(campaign.get("consent_media_uri") or "").strip():
+        raise ValueError("Consent gate is enabled but no consent recording is set")

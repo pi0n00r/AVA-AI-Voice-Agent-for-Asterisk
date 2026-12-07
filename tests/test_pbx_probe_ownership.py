@@ -7,6 +7,8 @@ import sys
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "admin_ui" / "backend"))
+
 from services import pbx_probe_ownership as journal
 
 CONNECTION = {"base_url": "http://pbx.invalid/ari", "username": "fixture", "ssl_verify": True, "password": "not-persisted"}
@@ -133,7 +135,7 @@ def test_corrupt_resource_record_cannot_be_used_for_arbitrary_ari_cleanup():
     assert path.exists()
 
 
-@pytest.mark.parametrize("evidence", ["refused", "delete_ack"])
+@pytest.mark.parametrize("evidence", ["refused", "delete_ack", "terminal"])
 def test_settlement_is_durable_before_absence_and_preserves_resource(evidence):
     owner = journal.create((RESOURCE,), None, CONNECTION)
     owner.creating(RESOURCE)
@@ -160,3 +162,34 @@ def test_failed_settlement_write_does_not_clear_uncertainty_in_memory(monkeypatc
     recovered, = journal.recover(CONNECTION)
     assert recovered.data["uncertain"] == [RESOURCE]
     recovered.finish(set(), set())
+
+
+@pytest.mark.parametrize("evidence", ["delete_ack", "terminal"])
+def test_finish_retries_positive_evidence_before_releasing_custody(monkeypatch, evidence):
+    owner = journal.create((RESOURCE,), None, CONNECTION)
+    owner.creating(RESOURCE)
+    path = owner.path
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_write", lambda *a: (_ for _ in ()).throw(OSError("fixture fsync")))
+        with pytest.raises(OSError):
+            owner.settled(RESOURCE, evidence=evidence)
+    # Absence was not confirmed, so retain the resource and the recovered ACK.
+    owner.finish({RESOURCE}, set())
+    recovered, = journal.recover(CONNECTION)
+    assert recovered.data[evidence] == [RESOURCE]
+    assert recovered.data["uncertain"] == []
+    recovered.finish(set(), set())
+    assert not path.exists()
+
+
+def test_new_journal_directory_is_durable_before_create_returns(monkeypatch):
+    observed = []
+    sync = journal._sync_directory
+    monkeypatch.setattr(journal, "_sync_directory", lambda directory: (observed.append(directory), sync(directory))[1])
+    owner = journal.create((RESOURCE,), None, CONNECTION)
+    try:
+        assert owner.path.parent.parent in observed
+        assert owner.path.parent.parent.parent in observed
+        assert observed.index(owner.path.parent.parent) < observed.index(owner.path.parent)
+    finally:
+        owner.finish(set(), set())

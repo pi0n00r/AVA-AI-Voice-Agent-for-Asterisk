@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from src.core.outbound_config import campaign_media_revision
 from src.core.models import CallSession
 from src.core.session_store import SessionStore
 from src.engine import Engine, _outbound_attempt_stale_seconds
@@ -49,6 +50,7 @@ def _outbound_handoff_engine(outcome, presence):
         ),
         finish_attempt=AsyncMock(),
     )
+    engine._outbound_attempt_meta_by_attempt_id["attempt-1"]["media_revision"] = campaign_media_revision(engine.outbound_store.get_campaign.return_value)
     return engine
 
 
@@ -111,7 +113,7 @@ async def _run_one_scheduler_tick(engine, monkeypatch):
 
     monkeypatch.setattr(
         "src.engine.asyncio",
-        SimpleNamespace(sleep=bounded_sleep, CancelledError=asyncio.CancelledError),
+        SimpleNamespace(sleep=bounded_sleep, CancelledError=asyncio.CancelledError, create_task=asyncio.create_task, shield=asyncio.shield),
     )
     await engine._outbound_scheduler_loop()
 
@@ -691,3 +693,37 @@ async def test_campaign_capacity_is_independent_between_campaigns():
 
     assert await engine._outbound_campaign_capacity("campaign-a", 2) == (1, 1, 0)
     assert await engine._outbound_campaign_capacity("campaign-b", 3) == (2, 1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inserted", ["late-attempt", None])
+async def test_cancelled_scheduler_retains_late_attempt_insert_owner(inserted):
+    campaign = _campaign(voicemail_drop_enabled=0)
+    engine = _scheduler_engine(campaign, campaign)
+    engine._outbound_campaign_in_window = lambda *args: True
+    engine._outbound_release_prepared_attempt = AsyncMock()
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def create(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return inserted
+    engine.outbound_store.create_attempt = create
+    task = asyncio.create_task(engine._outbound_scheduler_loop())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        await asyncio.wait_for(task, 1)
+        assert engine._outbound_preparation_cleanup_tasks
+        engine._outbound_originate_attempt.assert_not_awaited()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tuple(engine._outbound_preparation_cleanup_tasks)), 1)
+        if inserted:
+            assert engine._outbound_release_prepared_attempt.await_args.args[1] == inserted
+        else:
+            engine.outbound_store.release_leased_lead.assert_awaited_once()
+            assert engine.outbound_store.release_leased_lead.await_args.kwargs["expected_lease_token"] == "lease-token-1"
+        engine._outbound_originate_attempt.assert_not_awaited()
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from src.engine import Engine, OUTBOUND_CUSTOM_VARS_MAX_SERIALIZED_BYTES
+from src.core.outbound_config import campaign_media_revision
 
 
 def _engine(*, readback, custom_vars=None):
@@ -47,6 +48,7 @@ def _engine(*, readback, custom_vars=None):
         get_active_attempt_runtime_context=AsyncMock(return_value=None),
         finish_attempt=AsyncMock(),
     )
+    engine._outbound_attempt_meta_by_attempt_id["attempt-1"]["media_revision"] = campaign_media_revision(engine.outbound_store.get_campaign.return_value)
     return engine
 
 

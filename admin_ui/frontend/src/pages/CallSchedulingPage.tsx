@@ -949,7 +949,7 @@ const CallSchedulingPage = () => {
 
     // Unused media upload/preview functions removed
 
-    const previewRecordingByUri = async (mediaUri: string) => {
+    const previewRecordingByUri = async (mediaUri: string, kind: 'consent' | 'voicemail') => {
         const uri = (mediaUri || '').trim();
         if (!uri) return;
 
@@ -993,8 +993,14 @@ const CallSchedulingPage = () => {
         }
 
         try {
-            const res = await axios.get('/api/outbound/recordings/preview.wav', {
-                params: { media_uri: uri },
+            const field = kind === 'consent' ? 'consent_media_uri' : 'voicemail_drop_media_uri';
+            const saved = campaignModalMode === 'edit' && selectedCampaign
+                && uri === String((selectedCampaign as any)[field] || '').trim();
+            const endpoint = saved
+                ? `/api/outbound/campaigns/${encodeURIComponent(selectedCampaign!.id)}/${kind}/preview.wav`
+                : '/api/outbound/recordings/preview.wav';
+            const res = await axios.get(endpoint, {
+                params: saved ? undefined : { media_uri: uri },
                 responseType: 'blob'
             });
             const url = URL.createObjectURL(res.data);
@@ -2318,7 +2324,7 @@ const CallSchedulingPage = () => {
                                                 disabled={!modalConsentEnabled || !String((campaignModalMode === 'create' ? (createForm as any).consent_media_uri : (editForm as any).consent_media_uri) || '').trim()}
                                                 onClick={() => {
                                                     const uri = String((campaignModalMode === 'create' ? (createForm as any).consent_media_uri : (editForm as any).consent_media_uri) || '').trim();
-                                                    if (uri) previewRecordingByUri(uri);
+                                                    if (uri) previewRecordingByUri(uri, 'consent');
                                                 }}
                                             >
                                                 {(() => {
@@ -2437,7 +2443,7 @@ const CallSchedulingPage = () => {
                                                 disabled={!modalVoicemailEnabled || !String((campaignModalMode === 'create' ? (createForm as any).voicemail_drop_media_uri : (editForm as any).voicemail_drop_media_uri) || '').trim()}
                                                 onClick={() => {
                                                     const uri = String((campaignModalMode === 'create' ? (createForm as any).voicemail_drop_media_uri : (editForm as any).voicemail_drop_media_uri) || '').trim();
-                                                    if (uri) previewRecordingByUri(uri);
+                                                    if (uri) previewRecordingByUri(uri, 'voicemail');
                                                 }}
                                             >
                                                 {(() => {

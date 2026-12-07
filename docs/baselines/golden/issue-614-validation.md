@@ -5,15 +5,15 @@ outbound safety-net channel-variable writes, bounded read-back reconciliation,
 consent enforcement on AMD return, and restart recovery across the AMD hop.
 This record is not a release validation gate: live PBX scenarios that have not
 yet been executed against Asterisk are explicitly marked **NOT RUN** until live
-call-ID evidence is collected before production acceptance. The automated cases below passed in the PR61 correction matrix (639 tests),
-with 511 further shared-routing checks. See the v7.8.0 candidate validation
+call-ID evidence is collected before production acceptance. The automated cases below passed in the final PR61 source matrix (1,242 tests),
+including shared routing, media ownership, recovery, cancellation and clock correction. See the v7.8.0 candidate validation
 record and its exact source/test receipt; these results do not qualify calls.
 
 ## Candidate
 
 - **Issue:** #614 (`fix(outbound): harden post-answer safety-net writes with fail-closed verification`)
 - **Base:** `main`
-- **Database migration:** none (`outbound_campaigns.agent_routing_method` already exists)
+- **Database migration:** additive lead/attempt lease tokens, attempt `dialing_started_at_utc`, routing namespace, and qualified `media_revision`; rollback does not require dropping these columns.
 - **Configuration migration:** none (existing `aava-outbound-amd` dialplan contract preserved)
 - **Live target:** pending Asterisk 20 live call-ID pass (e.g., `voiprnd` or contributor lab)
 
@@ -21,13 +21,13 @@ record and its exact source/test receipt; these results do not qualify calls.
 
 | Gate | Result |
 |---|---|
-| ARI tri-state channel variable write tests | NOT RUN — no local or CI run recorded for this revision; covers `tests/test_ari_client_dialplan_validation.py` (`set_channel_var_result` 2xx/4xx/5xx/3xx/malformed/exception + backward-compatible `set_channel_var`) |
-| Post-answer safety-net lifecycle & failure-mode tests | NOT RUN — no local or CI run recorded for this revision; covers `tests/test_outbound_safety_net.py` (happy paths, 4xx rejections, 5xx/exception reconciliation, 404 channel disappearance, consent fail-closed, HUMAN routing refresh, cleanup idempotency, log/error redaction, ringing & AMD restart recovery) |
-| Outbound `custom_vars` isolation & confirmation tests | NOT RUN — no local or CI run recorded for this revision; covers `tests/test_outbound_custom_vars.py` |
-| Outbound voicemail toggle & completion ownership tests | NOT RUN — no local or CI run recorded for this revision; covers `tests/test_outbound_voicemail_toggle.py` |
-| Outbound scheduler & AMD handoff safety tests | NOT RUN — no local or CI run recorded for this revision; covers `tests/test_outbound_scheduler_safety.py` |
-| Outbound SQLite store & runtime-context recovery tests | NOT RUN — no local or CI run recorded for this revision; covers `tests/test_outbound_store.py` (campaign vs. lead `agent_routing_method` recovery) |
-| Combined focused outbound suite | NOT RUN — no local or CI run recorded for this revision; command: `pytest -v tests/test_ari_client_dialplan_validation.py tests/test_outbound_safety_net.py tests/test_outbound_custom_vars.py tests/test_outbound_voicemail_toggle.py tests/test_outbound_scheduler_safety.py tests/test_outbound_store.py` |
+| ARI tri-state channel variable write tests | PASS — local automated source check; covers `tests/test_ari_client_dialplan_validation.py` (`set_channel_var_result` 2xx/4xx/5xx/3xx/malformed/exception + backward-compatible `set_channel_var`) |
+| Post-answer safety-net lifecycle & failure-mode tests | PASS — local automated source check; covers `tests/test_outbound_safety_net.py` (happy paths, 4xx rejections, 5xx/exception reconciliation, 404 channel disappearance, consent fail-closed, HUMAN routing refresh, cleanup idempotency, log/error redaction, ringing & AMD restart recovery) |
+| Outbound `custom_vars` isolation & confirmation tests | PASS — local automated source check; covers `tests/test_outbound_custom_vars.py` |
+| Outbound voicemail toggle & completion ownership tests | PASS — local automated source check; covers `tests/test_outbound_voicemail_toggle.py` |
+| Outbound scheduler & AMD handoff safety tests | PASS — local automated source check; covers `tests/test_outbound_scheduler_safety.py` |
+| Outbound SQLite store & runtime-context recovery tests | PASS — local automated source check; covers `tests/test_outbound_store.py` (campaign vs. lead `agent_routing_method` recovery) |
+| Combined focused outbound suite | PASS — included in the 1,242-test local source matrix; command: `pytest -v tests/test_ari_client_dialplan_validation.py tests/test_outbound_safety_net.py tests/test_outbound_custom_vars.py tests/test_outbound_voicemail_toggle.py tests/test_outbound_scheduler_safety.py tests/test_outbound_store.py` |
 
 ## Live call-path matrix
 
@@ -59,7 +59,7 @@ record and its exact source/test receipt; these results do not qualify calls.
 
 - `ARIClient.set_channel_var() -> bool` retains its existing signature and return
   contract for unrelated callers (`TALK_DETECT`, VICIdial `AI_AGENT` override).
-- The v7.8 integration adds a nullable attempt routing namespace column through
+- The v7.8 integration adds nullable attempt routing and qualified-media revision columns through
   the serialized SQLite migration. Existing attempts without that namespace fail
   closed instead of guessing from a subsequently edited campaign. The deployed
   outbound dialplan still needs the separate live acceptance gate.
