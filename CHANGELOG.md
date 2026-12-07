@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Selected upstream fixes
 
+- Update the development-only cross-spawn dependency to 7.1.2; the lockfile installs successfully and literal child-process arguments survive unchanged (upstream #954).
+
 - Setup applies the selected transport and AudioSocket port through the local YAML override when the base configuration contains literal values (upstream #956).
 
 - Setup preserves untouched .env lines and quotes edited values consistently for Compose and the engine, refusing unrepresentable values before writing (upstream #957).
