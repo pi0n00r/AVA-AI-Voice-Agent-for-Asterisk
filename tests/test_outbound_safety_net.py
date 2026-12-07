@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from src.core.models import CallSession
-from src.core.outbound_config import consent_gate_enabled
+from src.core.outbound_config import consent_gate_enabled, campaign_media_revision
 from src.core.outbound_store import OutboundStore
 from src.core.session_store import SessionStore
 from src.engine import Engine
@@ -71,6 +71,7 @@ def _make_engine(*, campaign=_UNSET, meta=_UNSET, store=None):
     engine._ari_playback_waiters = {}
     engine._called_number_cache = {}
     engine.bridges = {}
+    engine._attended_transfer_agent_channel_to_call_id = {}
     engine.session_store = SessionStore()
     engine.providers = {}
     engine.vad_manager = None
@@ -129,6 +130,11 @@ def _make_engine(*, campaign=_UNSET, meta=_UNSET, store=None):
         engine.outbound_store = store
     else:
         resolved_campaign = _make_campaign() if campaign is _UNSET else campaign
+        if resolved_meta and isinstance(resolved_campaign, dict):
+            try:
+                resolved_meta.setdefault("media_revision", campaign_media_revision(resolved_campaign))
+            except (TypeError, ValueError):
+                pass
         engine.outbound_store = SimpleNamespace(
             set_attempt_channel=AsyncMock(),
             set_lead_state=AsyncMock(),
@@ -950,6 +956,7 @@ async def test_restart_during_amd_hop_recovers_and_enforces_policy(
             "agent_routing_method": "ai_agent",
             "voicemail_drop_enabled": False,
             "consent_enabled": consent_on,
+            "consent_media_uri": "sound:fixture-consent",
         }
     )
     await store.import_leads_csv(campaign["id"], b"name,phone_number\nBob,+15553334444\n")
@@ -1002,6 +1009,7 @@ async def test_restart_during_amd_hop_fails_closed_on_missing_or_corrupt_metadat
     campaign = await store.create_campaign(
         {
             "name": "Restart AMD Fail", "timezone": "UTC", "default_context": "sales",
+            "voicemail_drop_enabled": False,
             "daily_window_start_local": "00:00", "daily_window_end_local": "00:00",
         }
     )
@@ -1139,10 +1147,12 @@ async def test_bridge_is_owned_before_add_channel_can_fail():
     engine.ari_client.create_bridge = AsyncMock(return_value="bridge-1")
     engine.ari_client.add_channel_to_bridge = AsyncMock(return_value=False)
     engine.bridges = {}
-    engine._cleanup_call = AsyncMock()
+    engine.ari_client.destroy_bridge = AsyncMock(return_value=True)
     await Engine._handle_caller_stasis_start_hybrid(engine, "channel-1", {})
-    engine._cleanup_call.assert_awaited_once()
-    assert engine.bridges["channel-1"] == "bridge-1"
+    engine.ari_client.destroy_bridge.assert_awaited_once_with("bridge-1")
+    engine.ari_client.hangup_channel.assert_awaited_once_with("channel-1")
+    assert "channel-1" not in engine.bridges
+    assert not engine._caller_setup_bridge_owners
 
 
 @pytest.mark.asyncio
@@ -1166,3 +1176,111 @@ async def test_signed_consent_uri_survives_post_answer_safety_net():
     await engine._handle_outbound_answered("channel-1", {"id": "channel-1"}, ["outbound", "attempt-1"])
     assert engine._test_channel_vars["AAVA_CONSENT_PLAYBACK"] == uri.removeprefix("sound:")
     engine.ari_client.continue_in_dialplan.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_setup_bridge_delete_retains_custody_without_hanging_up_successor():
+    engine = _make_engine()
+    old = engine._outbound_attempt_meta_by_channel_id["channel-1"]
+    engine._caller_setup_bridge_owners = {"channel-1": ("owned-bridge", old)}
+    engine.bridges["channel-1"] = "owned-bridge"
+    engine.ari_client.destroy_bridge = AsyncMock(return_value=False)
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    assert engine._caller_setup_bridge_owners["channel-1"][0] == "owned-bridge"
+    engine.ari_client.hangup_channel.assert_awaited_once()
+    engine.ari_client.hangup_channel.reset_mock()
+    engine._outbound_attempt_meta_by_channel_id["channel-1"] = {"attempt_id": "successor"}
+    engine.ari_client.destroy_bridge.return_value = True
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    engine.ari_client.hangup_channel.assert_not_awaited()
+    assert not engine._caller_setup_bridge_owners and not engine.bridges
+
+
+@pytest.mark.asyncio
+async def test_outbound_profile_rejection_stops_caller_before_provider_selection():
+    from src.engine import _OutboundRoutingRejected
+    engine = _make_engine()
+    engine._outbound_attempt_meta_by_channel_id["channel-1"]["human_routing_verified"] = True
+    engine.ari_client.create_bridge = AsyncMock(return_value="bridge-1")
+    engine.ari_client.add_channel_to_bridge = AsyncMock(return_value=True)
+    engine._get_provider_kind = Mock(return_value="deepgram")
+    engine._resolve_session_tool_runtime = Mock()
+    engine._should_use_local_vad = Mock(return_value=False)
+    engine._save_session = AsyncMock()
+    engine._export_config_metrics = Mock()
+    engine._hydrate_vicidial_session = AsyncMock()
+    engine._resolve_audio_profile = AsyncMock(side_effect=_OutboundRoutingRejected("retired"))
+    engine._cleanup_call = AsyncMock()
+    await Engine._handle_caller_stasis_start_hybrid(engine, "channel-1", {})
+    engine._resolve_audio_profile.assert_awaited_once()
+    engine._cleanup_call.assert_awaited_once()
+    # The next operation after this guard would query AI_PROVIDER.
+    assert not any(c.kwargs.get("params", {}).get("variable") == "AI_PROVIDER"
+                   for c in engine.ari_client.send_command.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_metadata_get_timeout_keeps_verified_owner_identity():
+    engine = _make_engine()
+    owner = engine._outbound_attempt_meta_by_channel_id["channel-1"]
+    owner["human_routing_verified"] = True
+    engine.ari_client.send_command = AsyncMock(side_effect=asyncio.TimeoutError)
+    engine.ari_client.create_bridge = AsyncMock(return_value="bridge-1")
+    engine.ari_client.add_channel_to_bridge = AsyncMock(return_value=True)
+    engine._get_provider_kind = Mock(return_value="deepgram")
+    engine._resolve_session_tool_runtime = Mock()
+    engine._should_use_local_vad = Mock(return_value=False)
+    engine._save_session = AsyncMock()
+    engine._export_config_metrics = Mock(side_effect=RuntimeError("stop-after-hydration"))
+    engine._cleanup_call = AsyncMock()
+    await Engine._handle_caller_stasis_start_hybrid(engine, "channel-1", {})
+    saved = [call for call in engine._save_session.await_args_list if call.kwargs.get("require_current")]
+    assert saved
+    session = saved[-1].args[0]
+    assert session.outbound_attempt_id == owner["attempt_id"]
+    assert session.outbound_campaign_id == owner["campaign_id"]
+    assert session.outbound_lead_id == owner["lead_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["answer", "machine", "human"])
+async def test_changed_enabled_media_rejects_inflight_attempt_without_new_playback(stage):
+    campaign = _make_campaign(consent_enabled=1, consent_media_uri="sound:qualified-consent")
+    engine = _make_engine(campaign=campaign)
+    campaign["consent_media_uri"] = "sound:changed-consent"
+    if stage == "answer":
+        await engine._handle_outbound_answered("channel-1", {}, ["outbound", "attempt-1"])
+    else:
+        args = ["amd_result", "attempt-1", "MACHINE" if stage == "machine" else "HUMAN", "fixture", "accepted"]
+        await engine._handle_outbound_amd_result("channel-1", {}, args)
+    engine.ari_client.play_media.assert_not_awaited()
+    engine.ari_client.play_media_on_channel_with_id.assert_not_awaited()
+    engine._handle_caller_stasis_start_hybrid.assert_not_awaited()
+    engine.ari_client.hangup_channel.assert_awaited()
+
+
+@pytest.mark.parametrize("prefix", ["", "_", "__"])
+def test_channel_var_logging_redacts_signed_consent_playback(prefix):
+    from src.logging_config import sanitize_secrets
+    secret = "sound:http://fixture.invalid/prompt?signature=private-test-token"
+    event = {"event": "ChannelVarSet", "nested": {"variable": prefix + "AAVA_CONSENT_PLAYBACK", "value": secret}}
+    result = sanitize_secrets(None, "debug", event)
+    assert "private-test-token" not in str(result)
+    assert result["nested"]["variable"] == prefix + "AAVA_CONSENT_PLAYBACK"
+
+
+@pytest.mark.asyncio
+async def test_pre_session_hangup_failure_retains_owner_after_bridge_removed():
+    engine = _make_engine()
+    old = engine._outbound_attempt_meta_by_channel_id["channel-1"]
+    engine._caller_setup_bridge_owners = {"channel-1": ("bridge-1", old)}
+    engine.bridges["channel-1"] = "bridge-1"
+    engine.ari_client.destroy_bridge = AsyncMock(return_value=True)
+    engine.ari_client.hangup_channel.return_value = False
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    assert engine._caller_setup_bridge_owners["channel-1"] == (None, old)
+    assert not engine.bridges
+    engine.ari_client.hangup_channel.return_value = True
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    engine.ari_client.destroy_bridge.assert_awaited_once()
+    assert not engine._caller_setup_bridge_owners

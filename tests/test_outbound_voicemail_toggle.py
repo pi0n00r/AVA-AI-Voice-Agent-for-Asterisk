@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from src.core.outbound_config import voicemail_drop_enabled
+from src.core.outbound_config import voicemail_drop_enabled, campaign_media_revision
 from src.core.outbound_store import OutboundStore
 from src.engine import Engine
 
@@ -23,6 +23,12 @@ def _make_engine(store, meta):
     engine = Engine.__new__(Engine)
     engine.config = SimpleNamespace(asterisk=SimpleNamespace(app_name="fixture"))
     engine.outbound_store = store
+    current = getattr(getattr(store, "get_campaign", None), "return_value", None)
+    if isinstance(current, dict):
+        try:
+            meta.setdefault("media_revision", campaign_media_revision(current))
+        except (TypeError, ValueError):
+            pass  # Deliberately corrupt fixtures must reach the rejection path.
     if isinstance(store, SimpleNamespace) and not hasattr(store, "mark_lead_dialing"):
         store.mark_lead_dialing = AsyncMock(return_value=True)
     engine._outbound_extension_identity = "1000"

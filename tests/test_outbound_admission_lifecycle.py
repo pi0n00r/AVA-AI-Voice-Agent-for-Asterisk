@@ -237,3 +237,124 @@ def test_concurrent_legacy_database_initialization_serializes_migrations(tmp_pat
         assert connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         columns = {row[1] for row in connection.execute("PRAGMA table_info(outbound_attempts)")}
         assert {"lease_token", "dialing_started_at_utc"} <= columns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["start", "scheduler"])
+async def test_expired_successor_lease_uses_token_identity_after_clock_rollback(store, clock, route):
+    engine, campaign, lead, attempt = await prepared(store)
+    await store.finish_attempt(attempt, outcome="error")
+    clock.current -= timedelta(minutes=10)
+    await store.recycle_lead(lead["id"])
+    successor, = await store.lease_pending_leads(campaign["id"], limit=1, lease_seconds=60)
+    assert successor["lease_token"] != lead["lease_token"]
+    clock.current += timedelta(seconds=90)
+    restarted = OutboundStore(db_path=store._db_path)
+    if route == "start":
+        await restarted.set_campaign_status(campaign["id"], "paused")
+        await restarted.set_campaign_status(campaign["id"], "running", require_pending_leads=True)
+        assert (await restarted.list_leads(campaign["id"]))["leads"][0]["state"] == "pending"
+    else:
+        recovered, = await restarted.lease_pending_leads(campaign["id"], limit=1)
+        assert recovered["lease_token"] != successor["lease_token"]
+    assert len((await restarted.list_attempts(campaign["id"]))["attempts"]) == 1
+    if route == "start":
+        recovered, = await restarted.lease_pending_leads(campaign["id"], limit=1)
+    successor_attempt = await restarted.create_attempt(
+        campaign["id"], lead["id"], expected_lease_token=recovered["lease_token"])
+    assert successor_attempt and successor_attempt != attempt
+    assert await restarted.mark_lead_dialing(
+        lead["id"], attempt_id=successor_attempt, expected_lease_token=recovered["lease_token"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["start", "scheduler"])
+@pytest.mark.parametrize("consent,prompt", [("corrupt", "sound:consent"), (1, "")])
+async def test_invalid_consent_blocks_admission_without_consuming_leads(store, route, consent, prompt):
+    campaign = await store.create_campaign({"name": "Invalid stored consent", "voicemail_drop_enabled": False})
+    cid = campaign["id"]
+    await store.import_leads_csv(cid, b"phone_number\n1001\n1002\n")
+    with sqlite3.connect(store._db_path) as db:
+        db.execute("UPDATE outbound_campaigns SET consent_enabled=?, consent_media_uri=?, status=? WHERE id=?",
+                   (consent, prompt, "running" if route == "scheduler" else "paused", cid))
+    before = (await store.list_leads(cid))["leads"]
+    if route == "start":
+        with pytest.raises(ValueError):
+            await store.set_campaign_status(cid, "running")
+    else:
+        assert await store.lease_pending_leads(cid, limit=2) == []
+    assert (await store.get_campaign(cid))["status"] == "paused"
+    assert (await store.list_leads(cid))["leads"] == before
+    assert (await store.list_attempts(cid))["attempts"] == []
+
+
+@pytest.mark.asyncio
+async def test_attempt_media_binding_survives_restart_and_running_edit_requires_start(store):
+    engine, campaign, lead, attempt = await prepared(store)
+    await store.update_campaign(campaign["id"], {"consent_enabled": 1, "consent_media_uri": "sound:new-consent"})
+    current = await store.get_campaign(campaign["id"])
+    assert current["status"] == "paused"
+    restarted = OutboundStore(db_path=store._db_path)
+    meta = await restarted.get_active_attempt_runtime_context(attempt)
+    assert meta["media_revision"]
+    assert Engine._outbound_media_matches(meta, campaign)
+    assert not Engine._outbound_media_matches(meta, current)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_marks_late_store_worker_disconnected(store, monkeypatch):
+    campaign = await store.create_campaign({"name": "Canceled Start", "voicemail_drop_enabled": False})
+    cid = campaign["id"]
+    await store.import_leads_csv(cid, b"phone_number\n1001\n")
+    entered, release = threading.Event(), threading.Event()
+    original = store.set_campaign_status
+    retained = []
+    async def delayed_status(*args, **kwargs):
+        guard = kwargs["pretransaction_guard"]
+        def delayed_guard():
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("fixture timeout")
+            return guard()
+        kwargs["pretransaction_guard"] = delayed_guard
+        task = asyncio.create_task(original(*args, **kwargs))
+        retained.append(task)
+        return await asyncio.shield(task)
+    monkeypatch.setattr(store, "set_campaign_status", delayed_status)
+    monkeypatch.setattr(outbound, "_get_outbound_store", lambda: store)
+    task = asyncio.create_task(outbound.set_campaign_status(cid, outbound.CampaignStatusRequest(status="running")))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        result, = await asyncio.wait_for(asyncio.gather(*retained, return_exceptions=True), 2)
+        assert isinstance(result, ValueError) and "disconnected" in str(result)
+        assert (await store.get_campaign(cid))["status"] == "draft"
+    finally:
+        release.set()
+        await asyncio.gather(task, *retained, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry", ["lease", "window"])
+async def test_time_passing_during_admission_reads_cannot_authorize_dial(store, clock, monkeypatch, expiry):
+    engine, campaign, lead, attempt = await prepared(store)
+    snapshot = outbound_store._campaign_start_snapshot
+    advanced = False
+    def delayed_snapshot(row):
+        nonlocal advanced
+        if not advanced:
+            advanced = True
+            clock.current = (
+                datetime.fromisoformat(lead["leased_until_utc"].replace("Z", "+00:00")) + timedelta(seconds=1)
+                if expiry == "lease" else clock.current.replace(hour=17, minute=1)
+            )
+        return snapshot(row)
+    monkeypatch.setattr(outbound_store, "_campaign_start_snapshot", delayed_snapshot)
+    assert not await store.mark_lead_dialing(
+        lead["id"], attempt_id=attempt, expected_campaign=campaign,
+        expected_lease_token=lead["lease_token"])
+    current = (await store.list_leads(campaign["id"]))["leads"][0]
+    assert current["state"] == "leased" and current["attempt_count"] == 0

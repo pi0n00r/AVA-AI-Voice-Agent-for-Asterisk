@@ -331,22 +331,15 @@ async def _settle_reader_creation(creation: asyncio.Task) -> None:
         await _reap_media_read_worker(process)
 
 
-async def read_media_content_isolated(
-    filename: str,
-    revision: str,
-    *,
-    max_bytes: int,
-    timeout_seconds: float = _MEDIA_READ_WORKER_TIMEOUT_SECONDS,
+async def _run_media_worker(
+    arguments: list[str], *, input_data: bytes | None = None,
+    output_limit: int, timeout_seconds: float = _MEDIA_READ_WORKER_TIMEOUT_SECONDS,
     slot_timeout_seconds: float = 1.0,
 ) -> bytes:
-    """Read one prompt in a killable process, outside the shared thread pool."""
-    name = validate_filename(filename)
-    content_revision = validate_revision(revision)
-    limit = int(max_bytes)
-    if limit < 1:
-        raise ValueError("Media read limit must be positive")
+    """One bounded owner for process creation, communication and late cleanup."""
     loop = asyncio.get_running_loop()
-    slot_deadline = loop.time() + max(0.01, float(slot_timeout_seconds))
+    deadline = loop.time() + max(0.001, float(timeout_seconds))
+    slot_deadline = min(deadline, loop.time() + max(0.01, float(slot_timeout_seconds)))
     while not _claim_media_read_worker():
         remaining = slot_deadline - loop.time()
         if remaining <= 0:
@@ -356,26 +349,25 @@ async def read_media_content_isolated(
     process: asyncio.subprocess.Process | None = None
     release_slot = True
     try:
+        if loop.time() >= deadline:
+            raise asyncio.TimeoutError
         creation = asyncio.create_task(asyncio.create_subprocess_exec(
             sys.executable,
             str(Path(__file__).with_name("remote_pbx_media_worker.py")),
-            str(MEDIA_ROOT),
-            name,
-            content_revision,
-            str(limit),
-            stdin=asyncio.subprocess.DEVNULL,
+            *arguments,
+            stdin=asyncio.subprocess.PIPE if input_data is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         ))
         try:
-            process = await asyncio.shield(creation)
+            process = await asyncio.wait_for(asyncio.shield(creation), timeout=max(0.001, deadline - loop.time()))
         except BaseException:
             release_slot = False
             _retain_reader_reaper(_settle_reader_creation(creation))
             raise
         try:
             output, _stderr = await asyncio.wait_for(
-                process.communicate(), timeout=max(0.1, float(timeout_seconds))
+                (process.communicate(input_data) if input_data is not None else process.communicate()), timeout=max(0.001, deadline - loop.time())
             )
         except BaseException:
             # Exit notification can precede stdout EOF. The reaper owns the
@@ -396,14 +388,42 @@ async def read_media_content_isolated(
 
         if process.returncode == 3:
             raise MediaFileTooLargeError("media file exceeds the bounded read limit")
+        if process.returncode in (4, 5):
+            raise FileNotFoundError("isolated media read is missing, changed or invalid")
         if process.returncode != 0:
-            raise OSError("isolated media read failed")
-        if len(output) > limit or hashlib.sha256(output).hexdigest() != content_revision:
-            raise OSError("isolated media read returned unexpected content")
+            raise OSError("isolated media worker failed")
+        if len(output) > output_limit:
+            raise OSError("isolated media worker exceeded its output bound")
         return output
     finally:
         if release_slot:
             _release_media_read_worker()
+
+
+async def read_media_content_isolated(
+    filename: str, revision: str, *, max_bytes: int,
+    timeout_seconds: float = _MEDIA_READ_WORKER_TIMEOUT_SECONDS,
+    slot_timeout_seconds: float = 1.0,
+) -> bytes:
+    name, content_revision = validate_filename(filename), validate_revision(revision)
+    limit = int(max_bytes)
+    if limit < 1:
+        raise ValueError("Media read limit must be positive")
+    output = await _run_media_worker(
+        [str(MEDIA_ROOT), name, content_revision, str(limit)], output_limit=limit,
+        timeout_seconds=timeout_seconds, slot_timeout_seconds=slot_timeout_seconds,
+    )
+    if hashlib.sha256(output).hexdigest() != content_revision:
+        raise FileNotFoundError("isolated media read returned changed content")
+    return output
+
+
+async def media_fingerprints_isolated(payload: bytes, *, timeout_seconds: float) -> bytes:
+    return await _run_media_worker(
+        ["--fingerprints"], input_data=payload, output_limit=65536,
+        timeout_seconds=min(_MEDIA_READ_WORKER_TIMEOUT_SECONDS, timeout_seconds),
+        slot_timeout_seconds=min(1.0, max(0.01, timeout_seconds)),
+    )
 
 
 def upload_max_bytes() -> int:
@@ -554,7 +574,7 @@ def signature_matches(
     revision: str | None = None,
     configuration: MediaConfiguration | None = None,
 ) -> bool:
-    candidate = str(supplied or "")
+    candidate = str(supplied or "").removeprefix("aava1-")
     if not _SHA256_HEX.fullmatch(candidate):
         return False
     try:
@@ -660,7 +680,7 @@ def media_delivery_for_filename(
             f"{name}\n{content_revision}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
-        query = urlencode({"signature": signature})
+        query = urlencode({"signature": "aava1-" + signature})
         return (
             f"sound:{base}/{content_revision}/{quote(name, safe='')}?{query}",
             mode,
@@ -768,11 +788,13 @@ def looks_like_ava_media_uri(media_uri: str) -> bool:
     except ValueError:
         return False
     segments = parsed.path.rsplit("/", 2)
-    # The content-addressed path and signature are the Ava issuance protocol,
-    # including installations using a custom base path that has since changed.
-    # Ordinary third-party HTTP media remains outside this shape.
-    has_revision = len(segments) == 3 and _SHA256_HEX.fullmatch(segments[-2])
-    if "/api/pbx-media/" not in parsed.path and not has_revision:
+    # New issued URLs carry an explicit namespace, surviving origin/key
+    # changes without mistaking vendor content-addressed URLs for Ava media.
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    issued = query.get("signature", [""])[0]
+    if "/api/pbx-media/" not in parsed.path and not (
+        issued.startswith("aava1-") and _SHA256_HEX.fullmatch(issued[6:])
+    ):
         return False
     name = unquote(segments[-1])
     try:

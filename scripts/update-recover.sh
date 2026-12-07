@@ -1331,7 +1331,7 @@ install_release_cli() {
   local binary_name base_url binary_path sums_path expected actual
   install_dir="$(dirname "${AGENT_BIN}")"
   binary_name="$(release_binary_name)"
-  base_url="https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases/download/${version}"
+  base_url="https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/releases/download/${version}"
   TEMP_CLI_DIR="$(mktemp -d /tmp/aava-cli-install.XXXXXXXXXX)" || die "failed to create private CLI install directory"
   chmod 0700 "${TEMP_CLI_DIR}" || die "failed to secure private CLI install directory"
   binary_path="${TEMP_CLI_DIR}/${binary_name}"

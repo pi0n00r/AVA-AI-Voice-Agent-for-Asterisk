@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import structlog
 
-from .outbound_config import validate_voicemail_recording
+from .outbound_config import validate_voicemail_recording, validate_outbound_recordings, campaign_media_revision
 from .outbound_schedule import outbound_campaign_in_window
 
 logger = structlog.get_logger(__name__)
@@ -359,6 +359,7 @@ class OutboundStore:
             consent_result TEXT,
             context TEXT,
             routing_method TEXT,
+            media_revision TEXT,
             provider TEXT,
             call_history_call_id TEXT,
             error_message TEXT
@@ -476,6 +477,8 @@ class OutboundStore:
             cur.execute("ALTER TABLE outbound_attempts ADD COLUMN context TEXT")
         if "routing_method" not in acols:
             cur.execute("ALTER TABLE outbound_attempts ADD COLUMN routing_method TEXT")
+        if "media_revision" not in acols:
+            cur.execute("ALTER TABLE outbound_attempts ADD COLUMN media_revision TEXT")
         if "provider" not in acols:
             cur.execute("ALTER TABLE outbound_attempts ADD COLUMN provider TEXT")
 
@@ -770,7 +773,9 @@ class OutboundStore:
                         validate_retained_media(current)
                     merged = {**dict(current), **updates}
                     if str(current["status"]).lower() == "running":
-                        validate_voicemail_recording(merged)
+                        validate_outbound_recordings(merged)
+                        if campaign_media_revision(dict(current)) != campaign_media_revision(merged):
+                            updates["status"] = "paused"  # New enabled media requires a new Start qualification.
                     if (
                         "default_context" in updates
                         and "agent_routing_method" not in updates
@@ -854,7 +859,10 @@ class OutboundStore:
                                     WHERE a.lead_id=outbound_leads.id AND (
                                         a.ended_at_utc IS NULL
                                         OR a.lease_token=outbound_leads.lease_token
-                                        OR a.started_at_utc>=outbound_leads.updated_at_utc
+                                        OR ((length(COALESCE(a.lease_token,''))!=32 OR a.lease_token GLOB '*[^0-9a-f]*'
+                                                 OR length(COALESCE(outbound_leads.lease_token,''))!=32
+                                                 OR outbound_leads.lease_token GLOB '*[^0-9a-f]*')
+                                             AND a.started_at_utc>=outbound_leads.updated_at_utc)
                                     )
                                   )
                                 """,
@@ -871,7 +879,7 @@ class OutboundStore:
                                 ).fetchone()
                                 if pending is None or int(pending["count"] or 0) <= 0:
                                     raise ValueError("no pending leads to dial")
-                            validate_voicemail_recording(current_campaign)
+                            validate_outbound_recordings(current_campaign)
                             if precommit_guard is not None:
                                 postcommit_cleanup = precommit_guard()
                         cur = conn.execute(
@@ -1055,7 +1063,7 @@ class OutboundStore:
                               AND EXISTS (
                                 SELECT 1 FROM outbound_attempts a
                                 WHERE a.id=? AND a.lead_id=outbound_leads.id
-                                  AND a.rowid=(SELECT rowid FROM outbound_attempts WHERE lead_id=outbound_leads.id ORDER BY started_at_utc DESC,rowid DESC LIMIT 1)
+                                  AND a.rowid=(SELECT rowid FROM outbound_attempts WHERE lead_id=outbound_leads.id ORDER BY rowid DESC LIMIT 1)
                                   AND (
                                     (outbound_leads.state='leased' AND (
                                         (a.lease_token IS NOT NULL AND a.lease_token=outbound_leads.lease_token)
@@ -1144,6 +1152,13 @@ class OutboundStore:
                             campaign_id=campaign_id,
                         )
                         return []
+                    try:
+                        validate_outbound_recordings(dict(campaign_row))
+                    except (TypeError, ValueError):
+                        cur.execute("UPDATE outbound_campaigns SET status='paused', updated_at_utc=? WHERE id=?", (now, campaign_id))
+                        conn.commit()
+                        logger.warning("Paused campaign with invalid consent/recording configuration", campaign_id=campaign_id)
+                        return []
                     campaign_snapshot = dict(campaign_row)
                     campaign_snapshot["amd_options"] = _safe_json_loads(
                         str(campaign_snapshot.get("amd_options_json") or "{}")
@@ -1164,7 +1179,10 @@ class OutboundStore:
                                     WHERE a.lead_id=outbound_leads.id AND (
                                         a.ended_at_utc IS NULL
                                         OR a.lease_token=outbound_leads.lease_token
-                                        OR a.started_at_utc>=outbound_leads.updated_at_utc
+                                        OR ((length(COALESCE(a.lease_token,''))!=32 OR a.lease_token GLOB '*[^0-9a-f]*'
+                                                 OR length(COALESCE(outbound_leads.lease_token,''))!=32
+                                                 OR outbound_leads.lease_token GLOB '*[^0-9a-f]*')
+                                             AND a.started_at_utc>=outbound_leads.updated_at_utc)
                                     )
                                 )
                             )
@@ -1264,9 +1282,11 @@ class OutboundStore:
                         return False
                     campaign_id = str(lead["campaign_id"] or "")
                     if attempt_id:
+                        # Insertion order is the attempt generation order even
+                        # when a wall-clock correction moves timestamps backward.
                         attempt = conn.execute(
                             "SELECT started_at_utc, campaign_id, lease_token FROM outbound_attempts WHERE id=? AND lead_id=? AND ended_at_utc IS NULL "
-                            "AND rowid=(SELECT rowid FROM outbound_attempts WHERE lead_id=? ORDER BY started_at_utc DESC,rowid DESC LIMIT 1)",
+                            "AND rowid=(SELECT rowid FROM outbound_attempts WHERE lead_id=? ORDER BY rowid DESC LIMIT 1)",
                             (attempt_id, lead_id, lead_id),
                         ).fetchone()
                         if attempt is None:
@@ -1295,6 +1315,10 @@ class OutboundStore:
                         or _campaign_start_snapshot(dict(campaign))
                         != _campaign_start_snapshot(expected_campaign)
                     ):
+                        return False
+                    now_dt = datetime.now(timezone.utc)
+                    now = now_dt.isoformat()
+                    if not outbound_campaign_in_window(dict(campaign), now_dt):
                         return False
                     cur = conn.execute(
                         """
@@ -1387,7 +1411,7 @@ class OutboundStore:
                         ).fetchone()
                         latest = conn.execute(
                             "SELECT id FROM outbound_attempts WHERE lead_id=? "
-                            "ORDER BY started_at_utc DESC,rowid DESC LIMIT 1",
+                            "ORDER BY rowid DESC LIMIT 1",
                             (lead_id,),
                         ).fetchone()
                         owns_latest_attempt = bool(
@@ -1517,7 +1541,7 @@ class OutboundStore:
                             AND EXISTS (
                                 SELECT 1 FROM outbound_attempts a
                                 WHERE a.id=? AND a.lead_id=outbound_leads.id AND a.outcome=? AND a.ended_at_utc IS NOT NULL
-                                  AND a.rowid=(SELECT rowid FROM outbound_attempts WHERE lead_id=outbound_leads.id ORDER BY started_at_utc DESC,rowid DESC LIMIT 1)
+                                  AND a.rowid=(SELECT rowid FROM outbound_attempts WHERE lead_id=outbound_leads.id ORDER BY rowid DESC LIMIT 1)
                                   AND (
                                     outbound_leads.last_attempt_at_utc=a.started_at_utc
                                     OR (outbound_leads.state IN ('amd_pending','in_progress')
@@ -2251,12 +2275,13 @@ class OutboundStore:
                             saved_routing_method = "ai_context"  # Legacy explicit context API.
                     conn.execute(
                         """
-                        INSERT INTO outbound_attempts (id, campaign_id, lead_id, started_at_utc, context, routing_method, provider, lease_token)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO outbound_attempts (id, campaign_id, lead_id, started_at_utc, context, routing_method, provider, lease_token, media_revision)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             attempt_id, campaign_id, lead_id, now, context, saved_routing_method, provider,
                             lead["lease_token"] if lead is not None and lead["state"] == "leased" else None,
+                            campaign_media_revision(dict(conn.execute("SELECT * FROM outbound_campaigns WHERE id=?", (campaign_id,)).fetchone())),
                         ),
                     )
                     conn.commit()
@@ -2286,6 +2311,7 @@ class OutboundStore:
                             a.lead_id,
                             a.context,
                             a.routing_method,
+                            a.media_revision,
                             a.provider,
                             a.ari_channel_id AS channel_id,
                             l.phone_number,

@@ -27,6 +27,7 @@ import time
 import uuid
 import wave
 import zipfile
+from dataclasses import asdict
 from datetime import date, datetime, time as datetime_time, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -43,7 +44,7 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from src.audio.resampler import resample_audio
-from src.core.outbound_config import VOICEMAIL_RECORDING_REQUIRED, voicemail_drop_enabled
+from src.core.outbound_config import VOICEMAIL_RECORDING_REQUIRED, voicemail_drop_enabled, consent_gate_enabled
 from services.credential_spans import credential_spans
 from services import remote_pbx_media
 from services import pbx_probe_ownership
@@ -93,7 +94,7 @@ def _acquire_media_mutation_lock(*, deadline: float | None = None):
     descriptor: int | None = None
     try:
         media_dir = _media_dir()
-        os.makedirs(media_dir, exist_ok=True)
+        pbx_probe_ownership.durable_makedirs(Path(media_dir), mode=0o755)
         descriptor = os.open(
             os.path.join(media_dir, ".aava-media.lock"),
             os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
@@ -199,6 +200,7 @@ def _persist_ulaw(prefix: str, ulaw_data: bytes) -> tuple[str, str]:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
+        pbx_probe_ownership._sync_directory(Path(path).parent)
     finally:
         try:
             if temporary:
@@ -308,7 +310,10 @@ async def _ari_request_json(
                 if response.status in {204, 404}:
                     # DELETE must distinguish positive removal from absence.
                     return 404 if method == "DELETE" and response.status == 404 else None
-                return await response.json(content_type=None)
+                result = await response.json(content_type=None)
+                if not isinstance(result, (dict, list)):
+                    raise ValueError("ARI returned a malformed success body")
+                return result
     except HTTPException:
         raise
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
@@ -604,15 +609,19 @@ async def _media_content_revisions_before_deadline(
             detail="Remote PBX media qualification exceeded its request deadline.",
         )
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(_media_content_revisions, media_uris, configuration),
-            timeout=remaining,
-        )
-    except asyncio.TimeoutError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="Remote PBX media qualification exceeded its request deadline.",
-        ) from exc
+        snapshot = configuration or remote_pbx_media.media_configuration_snapshot()
+        payload = json.dumps({"uris": media_uris, "configuration": asdict(snapshot),
+                              "media_root": str(remote_pbx_media.MEDIA_ROOT),
+                              "media_dir": _media_dir()}).encode()
+        if len(payload) > 65536:
+            raise HTTPException(409, "Outbound media qualification input exceeds its bound.")
+        output = await remote_pbx_media.media_fingerprints_isolated(payload, timeout_seconds=remaining)
+        result = json.loads(output)
+        if not isinstance(result, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in result.items()):
+            raise ValueError("invalid fingerprint worker result")
+        return result
+    except (asyncio.TimeoutError, OSError, ValueError) as exc:
+        raise HTTPException(409, "Outbound recording verification failed or exceeded its request deadline.") from exc
 
 
 async def _assert_media_content_revisions_before_deadline(
@@ -659,7 +668,12 @@ async def _request_probe_resource_delete(
                 if owner is not None:
                     # Fsync positive evidence before any absence check. A crash
                     # before this write remains uncertain and fails closed.
-                    owner.settled(resource, evidence="delete_ack")
+                    try:
+                        owner.settled(resource, evidence="delete_ack")
+                    except OSError:
+                        # Keep the observed ACK in this owner through absence
+                        # confirmation; finish retries its durable write first.
+                        logger.warning("PBX deletion ACK persistence will be retried")
                 _uncertain_probe_creates.discard(resource)
             return True
         except (HTTPException, asyncio.TimeoutError):
@@ -795,6 +809,7 @@ def _register_probe_owner(owner: pbx_probe_ownership.Ownership) -> None:
         _probe_journal_paths[resource] = owner.path
         if owner.data["application"] and resource.startswith("channels/"):
             _probe_channel_applications[resource] = owner.data["application"]
+    _uncertain_probe_creates.difference_update(owner.data["resources"])
     _uncertain_probe_creates.update(owner.data["uncertain"])
 
 
@@ -986,6 +1001,29 @@ async def _cleanup_probe_resources(
     return len(confirmed) == len(resources)
 
 
+async def _observe_probe_playback(events, playback_resource: str, *, deadline: float) -> bool:
+    """Observe terminal proof even when the POST response is lost or late."""
+    while _deadline_remaining(deadline) > 0:
+        message = await asyncio.wait_for(events.receive(), timeout=_deadline_remaining(deadline))
+        if message.type == aiohttp.WSMsgType.TEXT:
+            event = json.loads(message.data)
+            playback = event.get("playback") if isinstance(event, dict) else None
+            if (isinstance(event, dict) and event.get("type") == "PlaybackFinished"
+                    and isinstance(playback, dict)
+                    and playback.get("id") == playback_resource.split("/", 1)[1]):
+                owner = _probe_owners.get(playback_resource)
+                if owner is not None:
+                    try:
+                        owner.settled(playback_resource, evidence="terminal")
+                    except OSError:
+                        logger.warning("Terminal playback evidence persistence will be retried")
+                _uncertain_probe_creates.discard(playback_resource)
+                return str(playback.get("state") or "").lower() == "done"
+        elif message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR}:
+            return False
+    return False
+
+
 async def _probe_http_media_on_pbx(
     media_uri: str,
     *,
@@ -1044,52 +1082,43 @@ async def _probe_http_media_on_pbx(
                     _probe_owners[bridge_resource].created(bridge_resource)
                     _probe_owners[playback_resource].creating(playback_resource)
                     _uncertain_probe_creates.add(playback_resource)
+                    observer = asyncio.create_task(_observe_probe_playback(
+                        events, playback_resource,
+                        deadline=min(operation_deadline, loop.time() + float(timeout_seconds)),
+                    ))
                     try:
-                        await _ari_request_json(
-                            "POST",
-                            f"{bridge_resource}/play/{playback_id}",
-                            json_body={"media": media_uri, "announcer_format": "ulaw"},
-                            expected_statuses=(200, 201),
-                            connection=connection,
-                        )
-                    except _ARIResponseError as exc:
-                        # Asterisk bridges/play returns this before allocating
-                        # a playback. Proxy errors, timeouts, 5xx and malformed
-                        # success bodies provide no such no-create evidence.
-                        if exc.ari_status == 404 and exc.ari_message == "Bridge not found":
-                            _probe_owners[playback_resource].settled(
-                                playback_resource, evidence="refused"
+                        try:
+                            await _ari_request_json(
+                                "POST", f"{bridge_resource}/play/{playback_id}",
+                                json_body={"media": media_uri, "announcer_format": "ulaw"},
+                                expected_statuses=(200, 201), connection=connection,
                             )
-                            _uncertain_probe_creates.discard(playback_resource)
-                        raise
-                    _uncertain_probe_creates.discard(playback_resource)
-                    _probe_owners[playback_resource].created(playback_resource)
-                    playback_deadline = min(
-                        operation_deadline, loop.time() + float(timeout_seconds)
-                    )
-                    while True:
-                        remaining = playback_deadline - loop.time()
-                        if remaining <= 0:
-                            break
-                        message = await asyncio.wait_for(events.receive(), timeout=remaining)
-                        if message.type == aiohttp.WSMsgType.TEXT:
-                            event = json.loads(message.data)
-                            playback = event.get("playback") if isinstance(event, dict) else None
-                            if (
-                                isinstance(event, dict)
-                                and event.get("type") == "PlaybackFinished"
-                                and isinstance(playback, dict)
-                                and str(playback.get("id") or "") == playback_id
-                            ):
-                                succeeded = str(playback.get("state") or "").lower() == "done"
+                        except _ARIResponseError as exc:
+                            if exc.ari_status == 404 and exc.ari_message == "Bridge not found":
+                                _probe_owners[playback_resource].settled(playback_resource, evidence="refused")
                                 _uncertain_probe_creates.discard(playback_resource)
-                                break
-                        elif message.type in {
-                            aiohttp.WSMsgType.CLOSE,
-                            aiohttp.WSMsgType.CLOSED,
-                            aiohttp.WSMsgType.ERROR,
-                        }:
-                            break
+                            else:
+                                try:
+                                    await asyncio.shield(observer)
+                                except (asyncio.TimeoutError, aiohttp.ClientError, ValueError):
+                                    pass
+                            raise
+                        except HTTPException:
+                            # Keep collecting an already-started playback. Its
+                            # exact terminal event fences late creation; an early
+                            # 404 alone never does. Qualification still fails.
+                            try:
+                                await asyncio.shield(observer)
+                            except (asyncio.TimeoutError, aiohttp.ClientError, ValueError):
+                                pass
+                            raise
+                        _uncertain_probe_creates.discard(playback_resource)
+                        _probe_owners[playback_resource].created(playback_resource)
+                        succeeded = await asyncio.shield(observer)
+                    finally:
+                        if not observer.done():
+                            observer.cancel()
+                        await asyncio.gather(observer, return_exceptions=True)
     except HTTPException:
         raise
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
@@ -2432,7 +2461,7 @@ async def set_campaign_status(
                         detail=VOICEMAIL_RECORDING_REQUIRED,
                     )
                 start_media_uris.append(media_uri)
-            if outbound_flag_enabled(campaign.get("consent_enabled"), default=False):
+            if consent_gate_enabled(campaign.get("consent_enabled")):
                 consent_uri = (campaign.get("consent_media_uri") or "").strip()
                 if not consent_uri:
                     raise HTTPException(
@@ -2511,6 +2540,8 @@ async def set_campaign_status(
             if requester_disconnected.is_set() or time.monotonic() >= expected_start_deadline:
                 raise ValueError("campaign Start admission expired or requester disconnected")
 
+        request_loop = asyncio.get_running_loop()
+
         def prepare_media_guard():
             release_media_lock = (
                 _acquire_media_mutation_lock(deadline=expected_start_deadline)
@@ -2519,10 +2550,17 @@ async def set_campaign_status(
             try:
                 precommit_media_guard()
                 if expected_media_configuration is not None:
-                    _assert_media_content_revisions(
-                        start_media_uris, expected_media_content_revisions,
-                        expected_media_configuration,
+                    check = asyncio.run_coroutine_threadsafe(
+                        _assert_media_content_revisions_before_deadline(
+                            start_media_uris, expected_media_content_revisions,
+                            expected_start_deadline, expected_media_configuration,
+                        ), request_loop,
                     )
+                    try:
+                        check.result(timeout=max(0.001, expected_start_deadline - time.monotonic()))
+                    except BaseException:
+                        check.cancel()  # Child/reaper retains the bounded worker slot.
+                        raise
                 precommit_media_guard()
                 return release_media_lock
             except BaseException:
@@ -2550,6 +2588,7 @@ async def set_campaign_status(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     finally:
+        requester_disconnected.set()
         if disconnect_watcher is not None:
             disconnect_watcher.cancel()
             try:

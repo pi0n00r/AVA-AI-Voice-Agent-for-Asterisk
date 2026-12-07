@@ -202,11 +202,14 @@ async def test_cancelled_real_media_reader_drains_paused_pipe_and_releases_slot(
 
     monkeypatch.setattr(remote_pbx_media.asyncio, "create_subprocess_exec", delayed_pipe_reader)
     try:
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(
-                remote_pbx_media.read_media_content_isolated(prompt.name, revision, max_bytes=len(content), timeout_seconds=0.25),
-                timeout=2.0,
-            )
+        read = asyncio.create_task(remote_pbx_media.read_media_content_isolated(
+            prompt.name, revision, max_bytes=len(content), timeout_seconds=10))
+        await asyncio.wait_for(paused.wait(), timeout=3)
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(read, timeout=2)
+        if remote_pbx_media._media_read_reapers:
+            await asyncio.wait_for(asyncio.gather(*remote_pbx_media._media_read_reapers), timeout=2)
         assert paused.is_set()
         assert children[0].returncode is not None
         assert remote_pbx_media._media_read_workers == 0
@@ -602,6 +605,9 @@ async def test_real_admin_app_serves_valid_signed_media_without_ui_jwt(
     media_uri = remote_pbx_media.media_uri_for_filename("main-app-fixture.ulaw")
     media_url = urlsplit(media_uri[6:])
 
+    monkeypatch.setenv("AAVA_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setenv("JWT_SECRET", "isolated-test-jwt-secret-not-used-outside-fixture")
+    monkeypatch.setenv("ADMIN_PASSWORD", "isolated-admin-test-fixture")
     backend_main = Path(__file__).resolve().parents[1] / "admin_ui" / "backend" / "main.py"
     spec = importlib.util.spec_from_file_location("aava_admin_main_for_media_test", backend_main)
     assert spec is not None and spec.loader is not None
@@ -1183,7 +1189,7 @@ async def test_pbx_route_probe_registers_pair_before_cancelable_cleanup(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_route_probe_waits_for_late_create_then_removes_pair(
+async def test_cancelled_route_probe_keeps_custody_through_early_404_and_late_create(
     media_env, monkeypatch
 ):
     monkeypatch.setenv("ASTERISK_HOST", "pbx.example.invalid")
@@ -1200,6 +1206,7 @@ async def test_cancelled_route_probe_waits_for_late_create_then_removes_pair(
     )
     create_started = asyncio.Event()
     release_create = asyncio.Event()
+    early_delete = asyncio.Event()
     create_params = {}
     deleted = set()
     calls = []
@@ -1240,12 +1247,15 @@ async def test_cancelled_route_probe_waits_for_late_create_then_removes_pair(
             lifecycle.append("create_completed")
             return {"id": create_params["channelId"]}
         if method == "DELETE":
-            assert lifecycle and lifecycle[0] == "create_completed"
+            if not lifecycle:
+                early_delete.set()
+                return 404
             lifecycle.append(f"delete:{resource}")
             deleted.add(resource)
             return None
         if method == "GET" and resource.startswith("applications/"):
-            return None
+            # The server still owns the pending create until both channels leave.
+            return {} if not lifecycle or len(deleted) < 2 else None
         if method == "GET" and resource in deleted:
             return None
         return {"id": resource.removeprefix("channels/")}
@@ -1263,8 +1273,11 @@ async def test_cancelled_route_probe_waits_for_late_create_then_removes_pair(
     )
     await asyncio.wait_for(create_started.wait(), timeout=1)
     task.cancel()
-    await asyncio.sleep(0)
+    await asyncio.wait_for(early_delete.wait(), 1)
     assert not deleted
+    assert outbound._pending_probe_cleanup
+    assert list(outbound.pbx_probe_ownership._root().glob("*.json"))
+    assert not task.done()
     release_create.set()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=1)
@@ -1770,6 +1783,8 @@ async def test_http_probe_cleans_generated_ids_after_ambiguous_play_failure(monk
     calls = []
 
     class Events:
+        async def receive(self):
+            return SimpleNamespace(type=outbound.aiohttp.WSMsgType.CLOSED)
         async def __aenter__(self):
             return self
 
@@ -2732,12 +2747,13 @@ async def test_repeated_request_cancellation_retains_recovery_lock_until_cleanup
 
 @pytest.mark.asyncio
 async def test_spawn_cancellation_keeps_reader_slot_until_creation_and_drain(monkeypatch):
-    started, created, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started, created, draining, drained = (asyncio.Event() for _ in range(4))
     class Child:
         returncode = None
         def kill(self):
             self.returncode = -9
         async def communicate(self):
+            draining.set()
             await drained.wait()
             return b"", b""
     child = Child()
@@ -2754,7 +2770,7 @@ async def test_spawn_cancellation_keeps_reader_slot_until_creation_and_drain(mon
         await task
     assert remote_pbx_media._media_read_workers == 1
     created.set()
-    await asyncio.sleep(0)
+    await asyncio.wait_for(draining.wait(), 1)
     assert remote_pbx_media._media_read_workers == 1
     drained.set()
     await asyncio.wait_for(asyncio.gather(*tuple(remote_pbx_media._media_read_reapers)), 1)
@@ -2790,7 +2806,7 @@ async def test_exited_reader_retains_slot_through_repeated_cancel_until_stdout_d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("evidence", ["refused", "delete_ack"])
+@pytest.mark.parametrize("evidence", ["refused", "delete_ack", "terminal"])
 async def test_restart_settles_absence_only_after_durable_evidence(monkeypatch, evidence):
     resource = "playbacks/aava-media-probe-" + "d" * 32
     connection = {"base_url": "http://pbx.invalid/ari", "username": "fixture"}
@@ -2799,6 +2815,8 @@ async def test_restart_settles_absence_only_after_durable_evidence(monkeypatch, 
     owner.creating(resource)
     owner.settled(resource, evidence=evidence)
     owner.close()
+    # This worker cached the old uncertainty before another worker settled it.
+    outbound._uncertain_probe_creates.add(resource)
     async def absent(method, target, **kwargs):
         assert target == resource
         if method == "DELETE":
@@ -2940,6 +2958,7 @@ async def test_only_documented_playback_refusal_clears_create_uncertainty(monkey
     class Events:
         async def __aenter__(self): return self
         async def __aexit__(self, *args): return False
+        async def receive(self): return SimpleNamespace(type=outbound.aiohttp.WSMsgType.CLOSED)
     class Session(Events):
         def __init__(self, **kwargs): pass
         def ws_connect(self, *args, **kwargs): return Events()
@@ -2963,3 +2982,119 @@ async def test_only_documented_playback_refusal_clears_create_uncertainty(monkey
         await outbound._probe_http_media_on_pbx("sound:http://fixture.invalid/test.ulaw")
     assert bool(retained.get("refused")) is settled
     assert bool(retained["uncertain"]) is not settled
+
+
+@pytest.mark.asyncio
+async def test_ari_success_null_is_not_authoritative_absence(monkeypatch):
+    class Response:
+        status = 200
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def json(self, **kwargs): return None
+    class Session(Response):
+        def __init__(self, **kwargs): pass
+        def request(self, *args, **kwargs): return Response()
+    monkeypatch.setattr(outbound.aiohttp, "ClientSession", Session)
+    with pytest.raises(HTTPException):
+        await outbound._ari_request_json("GET", "bridges/fixture", expected_statuses=(200, 404),
+            connection={"base_url": "http://pbx.invalid/ari", "username": "fixture", "password": "fixture", "ssl_verify": True})
+
+
+@pytest.mark.asyncio
+async def test_reader_deadline_includes_late_subprocess_creation(monkeypatch):
+    started, release = asyncio.Event(), asyncio.Event()
+    child = SimpleNamespace(returncode=None, communicate=AsyncMock(return_value=(b"", b"")))
+    child.kill = lambda: setattr(child, "returncode", -9)
+    async def spawn(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return child
+    monkeypatch.setattr(remote_pbx_media.asyncio, "create_subprocess_exec", spawn)
+    task = asyncio.create_task(remote_pbx_media.read_media_content_isolated("fixture.ulaw", "a" * 64, max_bytes=1024, timeout_seconds=.03))
+    await asyncio.wait_for(started.wait(), 1)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(task, .5)
+    assert remote_pbx_media._media_read_workers == 1
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tuple(remote_pbx_media._media_read_reapers)), 1)
+    assert child.returncode == -9
+    assert remote_pbx_media._media_read_workers == 0
+
+
+@pytest.mark.asyncio
+async def test_lost_playback_response_can_settle_only_from_exact_terminal_event(monkeypatch):
+    calls = []
+    sent = asyncio.Event()
+    class Events:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def receive(self):
+            await sent.wait()
+            resource = next(r for m, r in calls if m == "POST" and "/play/" in r)
+            return SimpleNamespace(type=outbound.aiohttp.WSMsgType.TEXT,
+                data=json.dumps({"type": "PlaybackFinished", "playback": {"id": resource.rsplit("/", 1)[1], "state": "done"}}))
+    class Session(Events):
+        def __init__(self, **kwargs): pass
+        def ws_connect(self, *args, **kwargs): return Events()
+    async def ari(method, resource, **kwargs):
+        calls.append((method, resource))
+        if method == "POST" and "/play/" in resource:
+            sent.set()
+            raise outbound._ARIResponseError(502, "proxy lost response")
+        if method == "DELETE":
+            assert kwargs["expected_statuses"] == (204, 404)
+            return 404  # Playback completed and disappeared before cleanup.
+        return None if method == "GET" else {}
+    monkeypatch.setattr(outbound.aiohttp, "ClientSession", Session)
+    monkeypatch.setattr(outbound, "_ari_request_json", ari)
+    monkeypatch.setattr(outbound, "_ari_credentials", lambda: ("fixture", "fixture"))
+    with pytest.raises(outbound._ARIResponseError):
+        await outbound._probe_http_media_on_pbx("sound:http://fixture.invalid/test.ulaw")
+    assert not outbound._pending_probe_cleanup
+    assert not list(outbound.pbx_probe_ownership._root().glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_vendor_signed_content_hash_uri_remains_third_party(media_env, monkeypatch):
+    monkeypatch.setenv("ASTERISK_HOST", "pbx.invalid")
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv("AAVA_PBX_MEDIA_BASE_URL", "http://ava.invalid/custom")
+    monkeypatch.setenv("AAVA_PBX_MEDIA_SIGNING_KEY", "fixture-signing-key-at-least-32-characters")
+    uri = "sound:https://vendor.invalid/" + "a" * 64 + "/prompt.ulaw?signature=" + "b" * 64
+    probe = AsyncMock()
+    monkeypatch.setattr(outbound, "_probe_http_media_on_pbx", probe)
+    assert not remote_pbx_media.looks_like_ava_media_uri(uri)
+    monkeypatch.setattr(outbound, "_assert_http_media_module", AsyncMock())
+    await outbound._assert_remote_media_available(uri)
+    assert probe.await_args.args[0] == uri
+
+
+@pytest.mark.asyncio
+async def test_fingerprint_worker_reads_selected_root_and_times_out_with_owned_cleanup(media_env, monkeypatch):
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "local")
+    monkeypatch.setattr(outbound, "_media_dir", lambda: str(media_env))
+    media_env.mkdir()
+    (media_env / "prompt.ulaw").write_bytes(b"bounded fixture")
+    uris = ["sound:ai-generated/prompt"]
+    expected = outbound._media_content_revisions(uris)
+    actual = await outbound._media_content_revisions_before_deadline(uris, asyncio.get_running_loop().time() + 5)
+    assert actual == expected and actual
+    assert remote_pbx_media._media_read_workers == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,status", [(FileNotFoundError("missing"), 404), (OSError("spawn unavailable"), 503)])
+async def test_fetch_failure_classifies_missing_vs_transient(media_env, monkeypatch, failure, status):
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
+    monkeypatch.setenv("AAVA_PBX_MEDIA_BASE_URL", "http://ava.invalid/api/pbx-media")
+    monkeypatch.setenv("AAVA_PBX_MEDIA_SIGNING_KEY", "fixture-signing-key-at-least-32-characters")
+    media_env.mkdir()
+    (media_env / "prompt.ulaw").write_bytes(b"fixture")
+    uri = remote_pbx_media.media_uri_for_filename("prompt.ulaw")
+    parsed = urlsplit(uri.removeprefix("sound:"))
+    monkeypatch.setattr(remote_pbx_media, "read_media_content_isolated", AsyncMock(side_effect=failure))
+    app = FastAPI()
+    app.include_router(pbx_media.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://ava.invalid") as client:
+        response = await client.get(parsed.path + "?" + parsed.query)
+    assert response.status_code == status

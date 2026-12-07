@@ -118,8 +118,10 @@ async def _fetch_outbound_media(
             detail="Media reader timed out; retry later",
             headers={"Retry-After": "1"},
         )
-    except OSError:
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Media file not found")
+    except OSError:
+        raise HTTPException(status_code=503, detail="Media reader I/O temporarily failed", headers={"Retry-After": "1"})
     except (ValueError, remote_pbx_media.RemoteMediaConfigurationError):
         raise HTTPException(status_code=404, detail="Media file not found")
     if hashlib.sha256(content).hexdigest() != revision:

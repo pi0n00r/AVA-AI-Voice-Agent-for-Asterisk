@@ -992,7 +992,9 @@ async def test_outbound_store_recovers_active_attempt_lead_context(tmp_path, mon
 
     recovered = await store.get_active_attempt_runtime_context(attempt_id)
 
+    from src.core.outbound_config import campaign_media_revision
     assert recovered == {
+        "media_revision": campaign_media_revision(campaign),
         "attempt_id": attempt_id,
         "campaign_id": campaign["id"],
         "lead_id": lead["id"],
@@ -1268,7 +1270,9 @@ async def test_running_voicemail_edits_preserve_valid_merged_recording(tmp_path,
     with pytest.raises(ValueError, match="Voicemail drop is enabled"):
         await store.update_campaign(cid, {"voicemail_drop_enabled": True})
     assert (await store.get_campaign(cid))["voicemail_drop_enabled"] == 0
-    await store.update_campaign(cid, {"voicemail_drop_enabled": True, "voicemail_drop_media_uri": "sound:fixture"})
+    changed = await store.update_campaign(cid, {"voicemail_drop_enabled": True, "voicemail_drop_media_uri": "sound:fixture"})
+    assert changed["status"] == "paused"
+    await store.set_campaign_status(cid, "running")
     # An omitted URI inherits the saved recording; unrelated edits remain possible.
     saved = await store.update_campaign(cid, {"voicemail_drop_enabled": True, "name": "Renamed"})
     assert saved["voicemail_drop_media_uri"] == "sound:fixture"

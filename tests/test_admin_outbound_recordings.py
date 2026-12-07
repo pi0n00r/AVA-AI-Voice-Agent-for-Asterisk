@@ -279,6 +279,8 @@ async def test_running_campaign_patch_checks_merged_recording_and_preserves_setu
         response = await api.patch(f"/outbound/campaigns/{cid}", json={"voicemail_drop_enabled": True, "name": "Renamed"})
         assert response.status_code == 200
         assert response.json()["voicemail_drop_media_uri"] == "sound:fixture"
+        assert response.json()["status"] == "paused"
+        await store.set_campaign_status(cid, "running")
         response = await api.patch(f"/outbound/campaigns/{cid}", json={"voicemail_drop_media_uri": None})
         assert response.status_code == 400
         assert (await store.get_campaign(cid))["voicemail_drop_media_uri"] == "sound:fixture"
