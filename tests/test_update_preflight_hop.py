@@ -60,7 +60,9 @@ def test_external_low_space_never_becomes_warning():
     with pytest.raises(p.Refusal, match='/var') as failure:
         p.assess(p.requirements(['ai_engine','admin_ui','local_ai_server']), measured)
     assert '25 GiB' in str(failure.value)
-    assert 'relocat' in str(failure.value)
+    assert 'relocat' not in str(failure.value)
+    assert 'Grow the filesystem that holds /var/lib' in str(failure.value)
+    assert 'Do not move a live store' in str(failure.value)
 
 
 def test_budget_components_and_shared_backup_are_explicit():
@@ -93,7 +95,7 @@ def test_unavailable_proof_is_hop_bound_and_measurements_survive(versions, monke
         assert result['warnings'] and result['capacity']['external_verified'] is False
         assert ('preliminary' in result['warnings'][0]) is preliminary
     else:
-        with pytest.raises(p.ExternalEvidenceUnavailable,match='sudo python3 cli/internal/updatepreflight/probe.py --prepare-external-storage'):
+        with pytest.raises(p.ExternalEvidenceUnavailable,match='fetch .cli/internal/updatepreflight/probe.py. from the target release ref.*--prepare-external-storage'):
             p.run(*args)
     assert observed==[allowed]
     assert p._allow_unverified_external.get() is False
