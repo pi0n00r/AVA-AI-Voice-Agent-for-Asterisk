@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Selected upstream fixes
 
+- Use the upstream corrected Deepgram Think default for new provider configurations while preserving explicit saved model selections (upstream #953).
+
 - Call-history search matches decoded spoken text across languages and quoted phrases without matching stored JSON field names; existing rows need no migration (upstream #958).
 
 - Updates preview handles a storage result with no warnings; the CLI emits an explicit empty warnings array (upstream #941).
