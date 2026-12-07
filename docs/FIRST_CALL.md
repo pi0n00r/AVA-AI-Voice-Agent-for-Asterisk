@@ -50,14 +50,6 @@ The AVA media address is **not** the PBX address. A working ARI connection only
 proves the control direction. The PBX must also reach AVA's media listener.
 For file playback, including pipeline streaming fallback, arrange the shared sounds
 directory on the PBX; a symlink created on AVA does not provision a remote PBX.
-Outbound consent and voicemail uploads additionally require an explicit remote-media
-mode. Use `AAVA_REMOTE_MEDIA_MODE=shared` for a real shared mount, or `http` with
-`AAVA_PBX_MEDIA_BASE_URL` and `AAVA_PBX_MEDIA_SIGNING_KEY` when the PBX runs
-`res_http_media_cache` and can reach Ava's `/api/pbx-media` endpoint. On a remote PBX,
-Campaign Start checks each enabled consent or voicemail prompt on an isolated ARI
-holding bridge, waits for the exact prompt to finish, and removes the probe without
-originating a call. Local PBXs and campaigns with both prompts disabled skip this
-remote-media qualification.
 See [transport compatibility](Transport-Mode-Compatibility.md) and
 [FreePBX integration](FreePBX-Integration-Guide.md).
 
