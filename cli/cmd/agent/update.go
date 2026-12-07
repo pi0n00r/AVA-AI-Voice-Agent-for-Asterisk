@@ -642,9 +642,9 @@ func acquireUpdateLock(repoRoot string) (func(), error) {
 	_, _ = f.Seek(0, 0)
 	_, _ = f.WriteString(fmt.Sprintf("pid=%d started_at=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339)))
 	return func() {
-		// Remove while still locked so no concurrent acquirer adopts the stale
-		// entry; a crashed run keeps the file for stale-lock reconciliation.
-		_ = os.Remove(lockPath)
+		// Keep the lock inode stable. The shell rollback runner opens this same
+		// path before flocking it; unlinking here could let that runner lock the
+		// old inode while another Go updater creates and locks a new one.
 		unlockUpdateFile(f)
 		_ = f.Close()
 	}, nil

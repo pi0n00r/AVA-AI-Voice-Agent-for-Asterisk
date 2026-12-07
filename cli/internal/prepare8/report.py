@@ -146,6 +146,7 @@ def build_report(observations=None):
 # Collectors execute in a dedicated process: closing an extra SQLite-family FD
 # in the serving process can release that process's other POSIX SQLite locks.
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -209,6 +210,19 @@ def _identity(metadata, *, scratch=False):
     return fields + (metadata.st_mtime_ns, metadata.st_ctime_ns)
 
 
+def _content_digest(fd, size):
+    """Hash an already bounded file without changing its descriptor offset."""
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < size:
+        chunk = os.pread(fd, min(1024 * 1024, size - offset), offset)
+        if not chunk:
+            raise _ChangedInput
+        digest.update(chunk)
+        offset += len(chunk)
+    return digest.digest()
+
+
 def _family_witness(path, handles):
     result = {}
     for suffix, limit in (('', MAX_MAIN_BYTES), ('-wal', MAX_WAL_BYTES),
@@ -229,17 +243,27 @@ def _family_witness(path, handles):
         opened = os.fstat(fd)
         if _identity(opened) != _identity(metadata) or not stat.S_ISREG(opened.st_mode):
             raise _ChangedInput
-        result[suffix] = (fd, opened)
+        # Some filesystems do not expose an mtime/ctime change for SQLite's
+        # in-place page writes. The main database is already capped at 16 MiB,
+        # so bind its bytes as well as its filesystem identity.
+        content = _content_digest(fd, opened.st_size) if suffix == '' else None
+        if _identity(os.fstat(fd)) != _identity(opened):
+            raise _ChangedInput
+        result[suffix] = (fd, opened, content)
     return result
 
 
 def _check_family(path, before, handles):
     after = _family_witness(path, handles)
-    for suffix, (fd, metadata) in before.items():
+    for suffix, (fd, metadata, content) in before.items():
         current = after.get(suffix)
         if current is None or _identity(os.fstat(fd), scratch=suffix) != _identity(metadata, scratch=suffix):
             raise _ChangedInput
         if _identity(current[1], scratch=suffix) != _identity(metadata, scratch=suffix):
+            raise _ChangedInput
+        if suffix == '' and (
+                _content_digest(fd, os.fstat(fd).st_size) != content
+                or current[2] != content):
             raise _ChangedInput
     # An RO WAL open may leave empty housekeeping files. A new nonempty WAL or
     # journal is concurrent business activity, not a current stable observation.

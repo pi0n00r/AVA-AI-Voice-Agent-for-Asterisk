@@ -347,6 +347,44 @@ printf 'RESTORED_UMASK=%s\\n' "$(umask)"
         assert sentinel.stat().st_mode & 0o777 == 0o600
 
 
+def test_upsert_env_preserves_encoded_password_bytes(tmp_path):
+    """The installer must not reinterpret the wizard's dotenv quoting."""
+    source = (ROOT / "install.sh").read_text().rsplit("\nmain \"$@\"", 1)[0]
+    (tmp_path / "install-functions.sh").write_text(source)
+    before = "ASTERISK_ARI_PASSWORD=old\n"
+    (tmp_path / ".env").write_text(before)
+    encoded = r'"synthetic\\path \"q\" & pipe|value"'
+    env = dict(os.environ, TEST_ENV_VALUE=encoded)
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source ./install-functions.sh; upsert_env ASTERISK_ARI_PASSWORD "$TEST_ENV_VALUE"',
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / ".env").read_text() == f"ASTERISK_ARI_PASSWORD={encoded}\n"
+    assert (tmp_path / ".env.bak").read_text() == before
+
+
+def test_decode_env_value_reverses_wizard_quoting_without_escape_expansion(tmp_path):
+    source = (ROOT / "install.sh").read_text().rsplit('\nmain "$@"', 1)[0]
+    (tmp_path / "install-functions.sh").write_text(source)
+    encoded = r'"synthetic\\path \"q\" & pipe|value\\n"'
+    result = subprocess.run(
+        ["bash", "-c", 'source ./install-functions.sh; decode_env_value "$TEST_ENV_VALUE"'],
+        cwd=tmp_path,
+        env=dict(os.environ, TEST_ENV_VALUE=encoded),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == 'synthetic\\path "q" & pipe|value\\n'
+
 @pytest.mark.parametrize("standalone,explicit", [(False, False), (True, False), (False, True), (False, "shell")])
 @pytest.mark.parametrize("failure", ["none", "entitlement", "unrelated"])
 def test_ui_guide_recovery_blocks_work_in_fresh_shells(tmp_path, standalone, explicit, failure):
