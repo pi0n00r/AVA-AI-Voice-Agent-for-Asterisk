@@ -404,12 +404,14 @@ async def test_scheduler_uses_the_transactional_lease_campaign_snapshot(monkeypa
     }
     engine = _scheduler_engine(poll_campaign, leased_campaign)
 
+    engine._outbound_agent_selector = lambda campaign, lead: (campaign["default_context"], campaign["agent_routing_method"])
     await _run_one_scheduler_tick(engine, monkeypatch)
 
     engine.outbound_store.create_attempt.assert_awaited_once_with(
         "campaign-1",
         "lead-1",
-        context="default",
+        context="leased-default",
+        routing_method="ai_context",
         provider=None,
         expected_campaign=leased_campaign,
         expected_lease_updated_at="lease-lead-generation",

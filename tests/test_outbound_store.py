@@ -618,7 +618,8 @@ async def test_lease_token_survives_a_csv_metadata_update_for_release(
 
 
 @pytest.mark.asyncio
-async def test_csv_agent_change_rejects_old_attempt_and_releases_its_lease(tmp_path):
+async def test_csv_agent_change_rejects_old_attempt_and_releases_its_lease(tmp_path, monkeypatch):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
     from src.core.outbound_store import OutboundStore
 
     store = OutboundStore(db_path=str(tmp_path / "call_history.db"))
@@ -647,7 +648,8 @@ async def test_csv_agent_change_rejects_old_attempt_and_releases_its_lease(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("successor_dialing", [False, True])
-async def test_superseded_undialed_attempt_closes_without_changing_successor(tmp_path, successor_dialing):
+async def test_superseded_undialed_attempt_closes_without_changing_successor(tmp_path, monkeypatch, successor_dialing):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
     from src.core.outbound_store import OutboundStore
 
     db_path = str(tmp_path / "call_history.db")
@@ -685,6 +687,7 @@ async def test_superseded_undialed_attempt_closes_without_changing_successor(tmp
 @pytest.mark.parametrize("operation", ["create", "dial"])
 @pytest.mark.parametrize("boundary", ["absolute", "daily"])
 async def test_window_is_rechecked_after_admission_lock(tmp_path, monkeypatch, operation, boundary):
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
     from src.core import outbound_store
 
     clock = [datetime(2026, 12, 6, 12, 0, 59, tzinfo=timezone.utc)]
@@ -1001,6 +1004,7 @@ async def test_outbound_store_recovers_active_attempt_lead_context(tmp_path, mon
         "custom_vars_valid": True,
         "custom_vars": {"task": "confirm"},
         "routing_method": "ai_agent",
+        "routing_valid": True,
     }
 
     with sqlite3.connect(db_path) as conn:
@@ -1456,3 +1460,89 @@ async def test_completion_lead_guard_respects_an_already_different_terminal_resu
     saved = (await store.list_leads(campaign["id"]))["leads"][0]
     assert saved["state"] == "failed"
     assert saved["last_outcome"] == "error"
+
+
+async def _review_attempt_fixture(tmp_path, monkeypatch):
+    from src.core.outbound_store import OutboundStore
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    store = OutboundStore(str(tmp_path / "review.db"))
+    campaign = await store.create_campaign({"name": "Review", "voicemail_drop_enabled": False, "default_context": "chosen", "agent_routing_method": "ai_agent", "daily_window_start_local": "00:00", "daily_window_end_local": "00:00"})
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+    await store.set_campaign_status(campaign["id"], "running")
+    lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+    attempt = await store.create_attempt(campaign["id"], lead["id"], context="chosen", routing_method="ai_agent")
+    return store, campaign, lead, attempt
+
+
+@pytest.mark.asyncio
+async def test_attempt_routing_pair_survives_campaign_edit_and_restart(tmp_path, monkeypatch):
+    from src.core.outbound_store import OutboundStore
+    store, campaign, lead, attempt = await _review_attempt_fixture(tmp_path, monkeypatch)
+    await store.update_campaign(campaign["id"], {"default_context": "Other", "agent_routing_method": "ai_context"})
+    recovered = await OutboundStore(store._db_path).get_active_attempt_runtime_context(attempt)
+    assert (recovered["context"], recovered["routing_method"]) == ("chosen", "ai_agent")
+    with sqlite3.connect(store._db_path) as conn:
+        conn.execute("UPDATE outbound_attempts SET routing_method=NULL WHERE id=?", (attempt,))
+    recovered = await OutboundStore(store._db_path).get_active_attempt_runtime_context(attempt)
+    assert recovered["routing_valid"] is False
+    assert recovered["routing_method"] is None
+
+
+@pytest.mark.asyncio
+async def test_reimport_changed_revision_releases_exact_token_lease(tmp_path, monkeypatch):
+    store, campaign, lead, attempt = await _review_attempt_fixture(tmp_path, monkeypatch)
+    await store.import_leads_csv(campaign["id"], b"phone_number,name\n1001,Edited\n", skip_existing=False)
+    assert await store.release_leased_lead(lead["id"], attempt_id=attempt, expected_lease_token=lead["lease_token"], expected_lease_updated_at=lead["updated_at_utc"])
+    assert (await store.list_leads(campaign["id"]))["leads"][0]["state"] == "pending"
+    assert await store.get_active_attempt_runtime_context(attempt) is None
+
+
+@pytest.mark.asyncio
+async def test_stale_attempt_closes_token_lease_after_lead_revision_changes(tmp_path, monkeypatch):
+    store, campaign, lead, attempt = await _review_attempt_fixture(tmp_path, monkeypatch)
+    with sqlite3.connect(store._db_path) as conn:
+        conn.execute("UPDATE outbound_attempts SET started_at_utc='2000-01-01T00:00:00+00:00' WHERE id=?", (attempt,))
+        conn.execute("UPDATE outbound_leads SET updated_at_utc='2026-12-06T12:00:01+00:00' WHERE id=?", (lead["id"],))
+    result = await store.cleanup_stale_attempts_and_leads()
+    assert result["attempts_closed"] == 1
+    assert result["leads_failed"] == 1
+    assert (await store.list_leads(campaign["id"]))["leads"][0]["state"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["consent_denied", "consent_timeout"])
+async def test_restart_repairs_terminal_consent_lead_as_canceled(tmp_path, monkeypatch, outcome):
+    from src.core.outbound_store import OutboundStore
+    store, campaign, lead, attempt = await _review_attempt_fixture(tmp_path, monkeypatch)
+    assert await store.mark_lead_dialing(lead["id"], attempt_id=attempt)
+    await store.finish_attempt(attempt, outcome=outcome)
+    result = await OutboundStore(store._db_path).cleanup_stale_attempts_and_leads()
+    assert result["leads_repaired"] == 1
+    assert (await store.list_leads(campaign["id"]))["leads"][0]["state"] == "canceled"
+
+
+@pytest.mark.asyncio
+async def test_start_media_wait_does_not_hold_sqlite_writer_lock(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from src.core.outbound_store import OutboundStore
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    store = OutboundStore(str(tmp_path / "lock.db"))
+    campaign = await store.create_campaign({"name": "Wait", "voicemail_drop_enabled": False})
+    entered, release, cleaned = threading.Event(), threading.Event(), threading.Event()
+    def prepare():
+        entered.set()
+        if not release.wait(2):
+            raise ValueError("test deadline")
+        return cleaned.set
+    task = asyncio.create_task(store.set_campaign_status(campaign["id"], "running", pretransaction_guard=prepare))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        with sqlite3.connect(store._db_path, timeout=.05) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE outbound_campaigns SET name='Concurrent edit' WHERE id=?", (campaign["id"],))
+            conn.commit()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 2)
+    assert cleaned.is_set()

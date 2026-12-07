@@ -60,12 +60,16 @@ async def prepared(store):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["pause", "window"])
 async def test_endpoint_delay_cannot_cross_final_dial_admission(store, clock, change):
+    if change == "window":
+        clock.current = clock.current.replace(hour=17, minute=0, second=50)
     engine, campaign, lead, attempt = await prepared(store)
     async def delayed_endpoint(_phone):
         if change == "pause":
             await store.set_campaign_status(campaign["id"], "paused")
         else:
-            clock.current += timedelta(hours=6)
+            clock.current += timedelta(seconds=20)
+            # Still inside the original lease: only the calling window closed.
+            assert clock.current < datetime.fromisoformat(lead["leased_until_utc"].replace("Z", "+00:00"))
         return "Local/1001@synthetic"
     engine._outbound_choose_endpoint = delayed_endpoint
     await engine._outbound_originate_attempt(campaign, lead, attempt)
@@ -171,7 +175,7 @@ async def test_admin_start_recovers_only_eligible_pre_attempt_lease(store, clock
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "no_attempt", "unfinished_same_lease", "unfinished_older_lease",
-    "finished_same_lease", "finished_newer_attempt", "finished_older_lease",
+    "finished_same_lease", "finished_equal_attempt", "finished_newer_attempt", "finished_older_lease",
 ])
 async def test_running_scheduler_after_restart_preserves_attempt_owned_expired_leases(store, clock, case):
     campaign = await store.create_campaign({"name": "Synthetic running recovery", "voicemail_drop_enabled": False})
@@ -189,11 +193,12 @@ async def test_running_scheduler_after_restart_preserves_attempt_owned_expired_l
             clock.current += timedelta(seconds=2)
             await store.recycle_lead(lead["id"])
             lead, = await store.lease_pending_leads(cid, limit=1, lease_seconds=60)
-        elif case == "finished_newer_attempt":
+        elif case in {"finished_equal_attempt", "finished_newer_attempt"}:
             # Legacy data can lack a matching token while its timestamp still
             # proves this is not an abandoned pre-attempt lease.
             with sqlite3.connect(store._db_path) as db:
-                db.execute("UPDATE outbound_attempts SET lease_token=? WHERE id=?", ("legacy-other-generation", attempt))
+                later = (clock.current + timedelta(seconds=int(case == "finished_newer_attempt"))).isoformat().replace("+00:00", "Z")
+                db.execute("UPDATE outbound_attempts SET lease_token=?, started_at_utc=? WHERE id=?", ("legacy-other-generation", later, attempt))
     clock.current += timedelta(seconds=120)
     before_lead = (await store.list_leads(cid))["leads"][0]
     before_attempts = (await store.list_attempts(cid))["attempts"]

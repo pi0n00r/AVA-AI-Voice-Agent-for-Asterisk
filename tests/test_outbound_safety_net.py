@@ -307,40 +307,48 @@ async def test_consent_denied_and_timeout_use_idempotent_completion_with_retries
 
     monkeypatch.setattr("src.engine.asyncio.sleep", controlled_sleep)
 
-    await engine._handle_outbound_amd_result(
-        "channel-1",
-        {"id": "channel-1"},
-        ["outbound_amd", "attempt-1", "HUMAN", "HUMAN-1000", "2" if consent_result == "denied" else "", consent_result],
-    )
+    try:
+        await engine._handle_outbound_amd_result(
+            "channel-1",
+            {"id": "channel-1"},
+            ["outbound_amd", "attempt-1", "HUMAN", "HUMAN-1000", "2" if consent_result == "denied" else "", consent_result],
+        )
 
-    await retry_started.wait()
-    owner = engine._outbound_attempt_meta_by_attempt_id["attempt-1"]
-    assert owner["completion_lead_state"] == "canceled"
-    assert owner["completion_result"]["outcome"] == f"consent_{consent_result}"
-    assert owner["completion_hangup_pending"] is True
-    assert not owner["completion_attempt_saved"]
-    engine._handle_caller_stasis_start_hybrid.assert_not_awaited()
+        await asyncio.wait_for(retry_started.wait(), timeout=2)
+        owner = engine._outbound_attempt_meta_by_attempt_id["attempt-1"]
+        assert owner["completion_lead_state"] == "canceled"
+        assert owner["completion_result"]["outcome"] == f"consent_{consent_result}"
+        assert owner["completion_hangup_pending"] is True
+        assert not owner["completion_attempt_saved"]
+        engine._handle_caller_stasis_start_hybrid.assert_not_awaited()
 
-    # Retry hangup succeeds while DB is still pending -> keeps completion owner.
-    retry_task = engine._outbound_forced_hangup_tasks["channel-1"]
-    allow_retry.set()
-    await retry_task
-    assert owner["completion_hangup_pending"] is False
-    assert engine._outbound_attempt_meta_by_attempt_id["attempt-1"] is owner
+        # Retry hangup succeeds while DB is still pending -> keeps completion owner.
+        retry_task = engine._outbound_forced_hangup_tasks["channel-1"]
+        allow_retry.set()
+        await asyncio.wait_for(retry_task, timeout=2)
+        assert owner["completion_hangup_pending"] is False
+        assert engine._outbound_attempt_meta_by_attempt_id["attempt-1"] is owner
 
-    # DB recovers -> stale cleanup flushes pending completion idempotently.
-    engine.outbound_store.finish_attempt.side_effect = None
-    owner["completion_retry_at"] = 0
-    await engine._outbound_cleanup_stale_attempts()
-    assert not engine._outbound_attempt_meta_by_attempt_id
-    assert not engine._outbound_attempt_meta_by_channel_id
-    engine.outbound_store.set_lead_state.assert_awaited_once_with(
-        "lead-1",
-        state="canceled",
-        last_outcome=f"consent_{consent_result}",
-        only_if_active=True,
-        expected_attempt_id="attempt-1",
-    )
+        # DB recovers -> stale cleanup flushes pending completion idempotently.
+        engine.outbound_store.finish_attempt.side_effect = None
+        owner["completion_retry_at"] = 0
+        await engine._outbound_cleanup_stale_attempts()
+        assert not engine._outbound_attempt_meta_by_attempt_id
+        assert not engine._outbound_attempt_meta_by_channel_id
+        engine.outbound_store.set_lead_state.assert_awaited_once_with(
+            "lead-1",
+            state="canceled",
+            last_outcome=f"consent_{consent_result}",
+            only_if_active=True,
+            expected_attempt_id="attempt-1",
+        )
+    finally:
+        allow_retry.set()
+        pending = tuple(engine._outbound_forced_hangup_tasks.values())
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +417,6 @@ async def test_explicit_4xx_rejection_on_required_var_fails_closed(
         "AAVA_OUTBOUND_PHONE",
         "AAVA_LEAD_NAME",
         "AAVA_AMD_OPTS",
-        "AAVA_CONSENT_ENABLED",
         "AAVA_CONSENT_TIMEOUT",
     ],
 )
@@ -516,6 +523,8 @@ async def test_indeterminate_write_reconciles_when_readback_matches():
     engine.ari_client.continue_in_dialplan.assert_awaited_once()
     engine.ari_client.hangup_channel.assert_not_awaited()
 
+    assert any(c.kwargs.get("params", {}).get("variable") == "AAVA_VM_ENABLED" for c in engine.ari_client.send_command.await_args_list)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_succeeds", [True, False])
@@ -575,21 +584,29 @@ async def test_indeterminate_write_and_indeterminate_readback_retains_ownership_
     engine.ari_client.set_channel_var_result.side_effect = write_result
     engine.ari_client.send_command = AsyncMock(return_value={"status": 503})
 
-    await engine._handle_outbound_answered(
-        "channel-1", {"id": "channel-1"}, ["outbound", "attempt-1"]
-    )
-    await retry_started.wait()
+    try:
+        await engine._handle_outbound_answered(
+            "channel-1", {"id": "channel-1"}, ["outbound", "attempt-1"]
+        )
+        await asyncio.wait_for(retry_started.wait(), timeout=2)
 
-    engine.ari_client.continue_in_dialplan.assert_not_awaited()
-    assert "attempt-1" in engine._outbound_attempt_meta_by_attempt_id
-    assert "channel-1" in engine._outbound_attempt_meta_by_channel_id
-    assert "channel-1" in engine._outbound_forced_hangup_tasks
+        engine.ari_client.continue_in_dialplan.assert_not_awaited()
+        assert "attempt-1" in engine._outbound_attempt_meta_by_attempt_id
+        assert "channel-1" in engine._outbound_attempt_meta_by_channel_id
+        assert "channel-1" in engine._outbound_forced_hangup_tasks
 
-    retry_task = engine._outbound_forced_hangup_tasks["channel-1"]
-    allow_retry.set()
-    await retry_task
-    assert not engine._outbound_attempt_meta_by_attempt_id
-    assert not engine._outbound_attempt_meta_by_channel_id
+        retry_task = engine._outbound_forced_hangup_tasks["channel-1"]
+        allow_retry.set()
+        await asyncio.wait_for(retry_task, timeout=2)
+        assert not engine._outbound_attempt_meta_by_attempt_id
+        assert not engine._outbound_attempt_meta_by_channel_id
+    finally:
+        allow_retry.set()
+        pending = tuple(engine._outbound_forced_hangup_tasks.values())
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1022,3 +1039,130 @@ async def test_restart_during_amd_hop_fails_closed_on_missing_or_corrupt_metadat
         saved_attempt = (await store.list_attempts(campaign["id"]))["attempts"][0]
         assert saved_attempt["outcome"] == "error"
         assert "custom_vars" in (saved_attempt["error_message"] or "")
+
+
+@pytest.mark.asyncio
+async def test_missing_enabled_consent_prompt_never_falls_back_to_beep():
+    engine = _make_engine(campaign=_make_campaign(consent_enabled=1, consent_media_uri=""))
+    await engine._handle_outbound_answered("channel-1", {"id": "channel-1"}, ["outbound", "attempt-1"])
+    engine.ari_client.continue_in_dialplan.assert_not_awaited()
+    assert not any(c.args[1] == "AAVA_CONSENT_PLAYBACK" for c in engine.ari_client.set_channel_var_result.await_args_list)
+    assert "recording" in engine.outbound_store.finish_attempt.await_args.kwargs["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_consent_write_must_be_confirmed_before_amd():
+    engine = _make_engine(campaign=_make_campaign(consent_enabled=0))
+    async def write(channel, variable, value):
+        return (False, 400) if variable == "AAVA_CONSENT_ENABLED" else (True, 204)
+    engine.ari_client.set_channel_var_result.side_effect = write
+    await engine._handle_outbound_answered("channel-1", {"id": "channel-1"}, ["outbound", "attempt-1"])
+    engine.ari_client.continue_in_dialplan.assert_not_awaited()
+    assert "AAVA_CONSENT_ENABLED" in engine.outbound_store.finish_attempt.await_args.kwargs["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_consent_enabled_during_human_routing_blocks_attach():
+    campaign = _make_campaign(consent_enabled=0)
+    engine = _make_engine(campaign=campaign)
+    async def edited(*args, **kwargs):
+        campaign["consent_enabled"] = 1
+    engine.outbound_store.set_lead_state.side_effect = edited
+    await engine._handle_outbound_amd_result("channel-1", {}, ["outbound_amd", "attempt-1", "HUMAN", "", "", "skipped"])
+    engine._handle_caller_stasis_start_hybrid.assert_not_awaited()
+    assert "attach admission" in engine.outbound_store.finish_attempt.await_args.kwargs["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_owner_winning_last_lead_write_prevents_human_attach():
+    engine = _make_engine(campaign=_make_campaign(consent_enabled=0))
+    async def retired(*args, **kwargs):
+        engine._outbound_attempt_meta_by_attempt_id.pop("attempt-1", None)
+        engine._outbound_attempt_meta_by_channel_id.pop("channel-1", None)
+    engine.outbound_store.set_lead_state.side_effect = retired
+    await engine._handle_outbound_amd_result("channel-1", {}, ["outbound_amd", "attempt-1", "HUMAN", "", "", "skipped"])
+    engine._handle_caller_stasis_start_hybrid.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outbound", [False, True])
+async def test_confirmed_outbound_selector_survives_failed_profile_reads(outbound):
+    from unittest.mock import Mock
+    class ProfileSaved(Exception):
+        pass
+    engine = _make_engine()
+    engine._outbound_attempt_meta_by_channel_id["channel-1"]["human_routing_verified"] = True
+    engine.ari_client.send_command = AsyncMock(side_effect=RuntimeError("GET unavailable"))
+    engine.transport_orchestrator = SimpleNamespace(agent_store=SimpleNamespace(default_slug=Mock(return_value="unrelated-default")))
+    engine._save_session = AsyncMock(side_effect=ProfileSaved)
+    session = SimpleNamespace(call_id="channel-1", is_outbound=outbound)
+    with pytest.raises(ProfileSaved):
+        await Engine._resolve_audio_profile(engine, session, "channel-1")
+    assert session.context_name == ("sales" if outbound else "unrelated-default")
+    assert session.routing_method == ("ai_agent" if outbound else "default")
+
+
+@pytest.mark.asyncio
+async def test_scheduler_shutdown_drains_cleanup_created_by_cancellation():
+    engine = Engine.__new__(Engine)
+    engine._outbound_preparation_cleanup_tasks = set()
+    entered, cleanup_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    async def cleanup():
+        cleanup_started.set()
+        await release.wait()
+    async def scheduler():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            task = asyncio.create_task(cleanup())
+            engine._outbound_preparation_cleanup_tasks.add(task)
+            task.add_done_callback(engine._outbound_preparation_cleanup_tasks.discard)
+    engine._outbound_scheduler_task = asyncio.create_task(scheduler())
+    await asyncio.wait_for(entered.wait(), 1)
+    stop = asyncio.create_task(engine._stop_outbound_scheduler(timeout_seconds=1))
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), 1)
+        assert not stop.done()
+        release.set()
+        await asyncio.wait_for(stop, 1)
+        assert not engine._outbound_preparation_cleanup_tasks
+    finally:
+        release.set()
+        await asyncio.gather(stop, engine._outbound_scheduler_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_bridge_is_owned_before_add_channel_can_fail():
+    engine = _make_engine()
+    engine._outbound_attempt_meta_by_channel_id["channel-1"]["human_routing_verified"] = True
+    engine.ari_client.create_bridge = AsyncMock(return_value="bridge-1")
+    engine.ari_client.add_channel_to_bridge = AsyncMock(return_value=False)
+    engine.bridges = {}
+    engine._cleanup_call = AsyncMock()
+    await Engine._handle_caller_stasis_start_hybrid(engine, "channel-1", {})
+    engine._cleanup_call.assert_awaited_once()
+    assert engine.bridges["channel-1"] == "bridge-1"
+
+
+@pytest.mark.asyncio
+async def test_indeterminate_voicemail_flag_conflict_blocks_handoff():
+    engine = _make_engine()
+    async def write(channel, variable, value):
+        if variable == "AAVA_VM_ENABLED":
+            return (None, 500)
+        return (True, 204)
+    engine.ari_client.set_channel_var_result.side_effect = write
+    engine.ari_client.send_command = AsyncMock(return_value={"value": "0"})
+    await engine._handle_outbound_answered("channel-1", {}, ["outbound", "attempt-1"])
+    engine.ari_client.continue_in_dialplan.assert_not_awaited()
+    assert any(c.kwargs.get("params", {}).get("variable") == "AAVA_VM_ENABLED" for c in engine.ari_client.send_command.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_signed_consent_uri_survives_post_answer_safety_net():
+    uri = "sound:https://media.invalid/custom/" + "a" * 64 + "/consent.ulaw?signature=" + "b" * 64
+    engine = _make_engine(campaign=_make_campaign(consent_enabled=1, consent_media_uri=uri))
+    await engine._handle_outbound_answered("channel-1", {"id": "channel-1"}, ["outbound", "attempt-1"])
+    assert engine._test_channel_vars["AAVA_CONSENT_PLAYBACK"] == uri.removeprefix("sound:")
+    engine.ari_client.continue_in_dialplan.assert_awaited_once()

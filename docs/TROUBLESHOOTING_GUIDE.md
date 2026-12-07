@@ -817,8 +817,9 @@ with `outcome="error"` and one of these sanitized attempt error messages:
 - `outbound channel disappeared before HUMAN attach while setting <VAR>`
 
 1. Search the AI Engine logs for the exact rejection and reconciliation markers
-   (variable values, phone numbers, lead names, and `custom_vars` payloads are
-   never logged):
+   below. These Engine diagnostics omit values; other HTTP/library logs may
+   include upstream payloads. Check filtered lines for sensitive data before
+   sharing them; do not share the entire container log:
 
    ```bash
    docker compose -p asterisk-ai-voice-agent logs ai_engine 2>&1 \
@@ -827,9 +828,10 @@ with `outcome="error"` and one of these sanitized attempt error messages:
    ```
 
 2. Distinguish the failure class:
-   - **HTTP 404 / channel disappeared:** the far end hung up or Asterisk tore
-     down the Local channel leg between answer and AMD handoff. Verify trunk
-     signaling and `core show channels` timing in Asterisk.
+   - **HTTP 404 / channel unavailable:** use the attempt error to identify
+     whether the failure occurred before AMD or at HUMAN attach. Verify whether
+     Asterisk or an intermediary returned the 404; a proxy 404 alone does not
+     prove teardown. Correlate Asterisk channel events and trunk signaling.
    - **HTTP 4xx (`400`/`409`) or unconfirmed read-back on required variables:**
      verify ARI user permissions, Asterisk HTTP/ARI stability, and that no
      reverse proxy is rewriting or redirecting `POST /ari/channels/*/variable`.
@@ -838,7 +840,8 @@ with `outcome="error"` and one of these sanitized attempt error messages:
      `voicemail_drop_enabled` / `consent_enabled` hold valid `0`/`1` values.
    - **`outbound consent was not accepted before HUMAN attach`:** consent is
      enabled on the campaign, but the dialplan returned `skipped` or an empty
-     `CONSENT_RESULT`. Regenerate and reload the `aava-outbound-amd` dialplan
+     final HUMAN `Stasis(...)` argument (`args[5]`, after consent DTMF). There is
+     no required channel variable named `CONSENT_RESULT`. Regenerate and reload the `aava-outbound-amd` dialplan
      snippet from **Call Scheduling → Setup Guide** and run
      `asterisk -rx "dialplan reload"`.
 3. Non-404 write warnings on recoverable variables (`AAVA_CAMPAIGN_ID`,

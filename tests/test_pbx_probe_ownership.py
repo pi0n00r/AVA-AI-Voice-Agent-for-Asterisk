@@ -103,7 +103,10 @@ def test_killed_worker_record_is_recovered_with_same_generation():
         f"o=j.create(({RESOURCE!r},),None,{CONNECTION!r}); "
         f"o.creating({RESOURCE!r}); print(o.path,flush=True); time.sleep(30)"
     )
-    worker = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    env = dict(os.environ)
+    backend = str(Path(__file__).resolve().parents[1] / "admin_ui" / "backend")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (backend, env.get("PYTHONPATH"))))
+    worker = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env=env)
     try:
         path = Path(worker.stdout.readline().strip())
         generation = json.loads(path.read_text())["generation"]
@@ -128,3 +131,32 @@ def test_corrupt_resource_record_cannot_be_used_for_arbitrary_ari_cleanup():
     with pytest.raises(journal.ProbeOwnershipBusy, match="invalid"):
         journal.recover(CONNECTION)
     assert path.exists()
+
+
+@pytest.mark.parametrize("evidence", ["refused", "delete_ack"])
+def test_settlement_is_durable_before_absence_and_preserves_resource(evidence):
+    owner = journal.create((RESOURCE,), None, CONNECTION)
+    owner.creating(RESOURCE)
+    path = owner.path
+    owner.settled(RESOURCE, evidence=evidence)
+    owner.close()  # Crash after positive evidence, before GET absence.
+    recovered, = journal.recover(CONNECTION)
+    assert recovered.data[evidence] == [RESOURCE]
+    assert recovered.data["resources"] == [RESOURCE]
+    assert recovered.data["uncertain"] == []
+    recovered.finish(set(), set())
+    assert not path.exists()
+
+
+def test_failed_settlement_write_does_not_clear_uncertainty_in_memory(monkeypatch):
+    owner = journal.create((RESOURCE,), None, CONNECTION)
+    owner.creating(RESOURCE)
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_write", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):
+            owner.settled(RESOURCE, evidence="delete_ack")
+    assert owner.data["uncertain"] == [RESOURCE]
+    owner.close()
+    recovered, = journal.recover(CONNECTION)
+    assert recovered.data["uncertain"] == [RESOURCE]
+    recovered.finish(set(), set())

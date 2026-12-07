@@ -84,9 +84,12 @@ _PBX_ROUTE_CURL_TIMEOUT_SECONDS = 10.0
 _PBX_ROUTE_CLEANUP_RESERVE_SECONDS = 2.0
 
 
-def _acquire_media_mutation_lock():
-    """Serialize media replacement with the final Start transaction."""
-    _media_thread_lock.acquire()
+def _acquire_media_mutation_lock(*, deadline: float | None = None):
+    """Serialize media replacement; Start waits before taking any DB lock."""
+    if deadline is None:
+        _media_thread_lock.acquire()
+    elif not _media_thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise ValueError("campaign Start media lock deadline expired")
     descriptor: int | None = None
     try:
         media_dir = _media_dir()
@@ -97,7 +100,14 @@ def _acquire_media_mutation_lock():
             0o600,
         )
         if fcntl is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | (fcntl.LOCK_NB if deadline is not None else 0))
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("campaign Start media lock deadline expired")
+                    time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
     except Exception:
         if descriptor is not None:
             os.close(descriptor)
@@ -190,12 +200,14 @@ def _persist_ulaw(prefix: str, ulaw_data: bytes) -> tuple[str, str]:
             os.fsync(handle.fileno())
         os.replace(temporary, path)
     finally:
-        if temporary:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
-        release_media_lock()
+        try:
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+        finally:
+            release_media_lock()
     return media_uri, delivery_mode
 
 
@@ -214,8 +226,8 @@ def _ari_url(resource: str) -> str:
 
 
 def _ari_credentials() -> tuple[str, str]:
-    username = remote_pbx_media.setting("ASTERISK_ARI_USERNAME", live=False) or remote_pbx_media.setting("ARI_USERNAME", live=False)
-    password = remote_pbx_media.setting("ASTERISK_ARI_PASSWORD", live=False) or remote_pbx_media.setting("ARI_PASSWORD", live=False)
+    username = os.getenv("ASTERISK_ARI_USERNAME") or os.getenv("ARI_USERNAME")
+    password = os.getenv("ASTERISK_ARI_PASSWORD") or os.getenv("ARI_PASSWORD")
     if not username or not password:
         raise HTTPException(
             status_code=409,
@@ -253,6 +265,13 @@ def _ari_connection_snapshot() -> Dict[str, Any]:
     }
 
 
+class _ARIResponseError(HTTPException):
+    def __init__(self, status: int, message: str | None = None):
+        super().__init__(409, f"Remote PBX media verification failed (ARI HTTP {status}).")
+        self.ari_status = status
+        self.ari_message = message
+
+
 async def _ari_request_json(
     method: str,
     resource: str,
@@ -278,12 +297,17 @@ async def _ari_request_json(
                 ssl=connection["ssl_verify"],
             ) as response:
                 if response.status not in expected_statuses:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"Remote PBX media verification failed (ARI HTTP {response.status}).",
-                    )
+                    message = None
+                    try:
+                        body = await response.json(content_type=None)
+                        if isinstance(body, dict):
+                            message = body.get("message")
+                    except (aiohttp.ClientError, ValueError):
+                        pass
+                    raise _ARIResponseError(response.status, message)
                 if response.status in {204, 404}:
-                    return None
+                    # DELETE must distinguish positive removal from absence.
+                    return 404 if method == "DELETE" and response.status == 404 else None
                 return await response.json(content_type=None)
     except HTTPException:
         raise
@@ -619,7 +643,7 @@ async def _request_probe_resource_delete(
         if remaining <= 0:
             break
         try:
-            await asyncio.wait_for(
+            deletion = await asyncio.wait_for(
                 _ari_request_json(
                     "DELETE",
                     resource,
@@ -630,7 +654,13 @@ async def _request_probe_resource_delete(
                 ),
                 timeout=min(5.0, remaining),
             )
-            _uncertain_probe_creates.discard(resource)
+            if deletion != 404:
+                owner = _probe_owners.get(resource)
+                if owner is not None:
+                    # Fsync positive evidence before any absence check. A crash
+                    # before this write remains uncertain and fails closed.
+                    owner.settled(resource, evidence="delete_ack")
+                _uncertain_probe_creates.discard(resource)
             return True
         except (HTTPException, asyncio.TimeoutError):
             if attempt < 2 and _deadline_remaining(deadline) > 0.25:
@@ -1014,13 +1044,24 @@ async def _probe_http_media_on_pbx(
                     _probe_owners[bridge_resource].created(bridge_resource)
                     _probe_owners[playback_resource].creating(playback_resource)
                     _uncertain_probe_creates.add(playback_resource)
-                    await _ari_request_json(
-                        "POST",
-                        f"{bridge_resource}/play/{playback_id}",
-                        json_body={"media": media_uri, "announcer_format": "ulaw"},
-                        expected_statuses=(200, 201),
-                        connection=connection,
-                    )
+                    try:
+                        await _ari_request_json(
+                            "POST",
+                            f"{bridge_resource}/play/{playback_id}",
+                            json_body={"media": media_uri, "announcer_format": "ulaw"},
+                            expected_statuses=(200, 201),
+                            connection=connection,
+                        )
+                    except _ARIResponseError as exc:
+                        # Asterisk bridges/play returns this before allocating
+                        # a playback. Proxy errors, timeouts, 5xx and malformed
+                        # success bodies provide no such no-create evidence.
+                        if exc.ari_status == 404 and exc.ari_message == "Bridge not found":
+                            _probe_owners[playback_resource].settled(
+                                playback_resource, evidence="refused"
+                            )
+                            _uncertain_probe_creates.discard(playback_resource)
+                        raise
                     _uncertain_probe_creates.discard(playback_resource)
                     _probe_owners[playback_resource].created(playback_resource)
                     playback_deadline = min(
@@ -1478,15 +1519,13 @@ async def _qualify_start_media(
     )
 
     async def run_checks() -> List[Any]:
-        return await asyncio.gather(
-            *(
-                _assert_remote_media_available(
-                    uri, deadline=deadline, configuration=configuration
-                )
-                for uri in media_uris
-            ),
-            return_exceptions=True,
-        )
+        # Sibling prompts share one Start owner. Finish each probe's cleanup
+        # before the next preflight examines the durable ownership journal.
+        for uri in media_uris:
+            await _assert_remote_media_available(
+                uri, deadline=deadline, configuration=configuration
+            )
+        return []
 
     checks = asyncio.create_task(run_checks())
     try:
@@ -2460,47 +2499,36 @@ async def set_campaign_status(
             )
 
         def precommit_media_guard():
+            # No media lock acquisition or file hashing inside SQLite's writer
+            # transaction. This callback only validates the final admission.
+            if requester_disconnected.is_set():
+                raise ValueError("requester disconnected before Start committed")
+            if time.monotonic() >= expected_start_deadline:
+                raise ValueError("campaign Start qualification deadline expired")
+            if expected_media_configuration is not None:
+                if remote_pbx_media.media_configuration_snapshot().revision != expected_media_configuration.revision:
+                    raise ValueError("remote PBX media configuration changed before Start committed")
+            if requester_disconnected.is_set() or time.monotonic() >= expected_start_deadline:
+                raise ValueError("campaign Start admission expired or requester disconnected")
+
+        def prepare_media_guard():
             release_media_lock = (
-                _acquire_media_mutation_lock() if start_media_uris else None
+                _acquire_media_mutation_lock(deadline=expected_start_deadline)
+                if start_media_uris else None
             )
-            completed = False
             try:
-                if requester_disconnected.is_set():
-                    raise ValueError("requester disconnected before Start committed")
-                if time.monotonic() >= expected_start_deadline:
-                    raise ValueError("campaign Start qualification deadline expired")
+                precommit_media_guard()
                 if expected_media_configuration is not None:
-                    try:
-                        current_revision = (
-                            remote_pbx_media.media_configuration_snapshot().revision
-                        )
-                    except remote_pbx_media.RemoteMediaConfigurationError as exc:
-                        raise ValueError(str(exc)) from exc
-                    if current_revision != expected_media_configuration.revision:
-                        raise ValueError(
-                            "remote PBX media configuration changed before Start committed"
-                        )
                     _assert_media_content_revisions(
-                        start_media_uris,
-                        expected_media_content_revisions,
+                        start_media_uris, expected_media_content_revisions,
                         expected_media_configuration,
                     )
-                    if (
-                        remote_pbx_media.media_configuration_snapshot().revision
-                        != expected_media_configuration.revision
-                    ):
-                        raise ValueError(
-                            "remote PBX media configuration changed before Start committed"
-                        )
-                    if time.monotonic() >= expected_start_deadline:
-                        raise ValueError("campaign Start qualification deadline expired")
-                if requester_disconnected.is_set():
-                    raise ValueError("requester disconnected before Start committed")
-                completed = True
+                precommit_media_guard()
                 return release_media_lock
-            finally:
-                if not completed and release_media_lock is not None:
+            except BaseException:
+                if release_media_lock is not None:
                     release_media_lock()
+                raise
 
         return _campaign_view(
             await store.set_campaign_status(
@@ -2511,6 +2539,9 @@ async def set_campaign_status(
                 require_pending_leads=expected_start_media is not None,
                 precommit_guard=(
                     precommit_media_guard if expected_start_media is not None else None
+                ),
+                pretransaction_guard=(
+                    prepare_media_guard if expected_start_media is not None else None
                 ),
             )
         )
