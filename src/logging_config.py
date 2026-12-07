@@ -153,7 +153,7 @@ def sanitize_secrets(logger, method_name, event_dict):
         
         sanitized = {}
         for key, value in d.items():
-            if variable_name == "AAVA_CUSTOM_VARS_JSON" and key == "value":
+            if variable_name in {"AAVA_CUSTOM_VARS_JSON", "AAVA_CONSENT_PLAYBACK"} and key == "value":
                 sanitized[key] = OUTBOUND_LEAD_CONTEXT_REDACTION
                 continue
 

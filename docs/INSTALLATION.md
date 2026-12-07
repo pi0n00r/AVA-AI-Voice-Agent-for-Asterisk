@@ -1,14 +1,14 @@
 # Asterisk AI Voice Agent - Installation and Upgrade Guide (v7.7)
 
-This guide covers fresh installations and the supported upgrade path to v7.7.7.
-Release-pinned commands require the v7.7.7 tag and artifacts to be published.
+This guide covers the maintained v7.7.6.1 errata release based on fleet v7.7.6.
+The candidate is not published or production-qualified; use the private deployment gate.
 Until then, stable operators should use the latest published release's guide.
 For an explicitly authorized pre-release upgrade, maintainers can substitute
 `--ref release/7.7` or `AAVA_RECOVERY_REF=release/7.7` only after that exact
 maintenance-branch revision has passed the required checks. This is development code, not a
 published release; never silently fall back from a missing release tag.
 For release-specific behavior changes, also read the
-[v7.7.7 migration notes](MIGRATION.md#v776-to-v777). Operators upgrading from
+[v7.7.6 migration notes](MIGRATION.md#v775-to-v776). Operators upgrading from
 v7.3.x or earlier must also follow the [v7.4 Agent migration](MIGRATION.md#v73x-to-v740).
 
 ## Select Compose for build/start commands
@@ -63,98 +63,34 @@ For a historical upgrade to v7.7.3, use the
 For a historical upgrade to v7.7.4, use the
 [v7.7.4 installation guide](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/blob/v7.7.4/docs/INSTALLATION.md#upgrade-to-v774-existing-checkout).
 
-## Upgrade to v7.7.7 (Existing Checkout)
+## Upgrade to v7.7.6.1 (Existing Checkout)
 
-7.7.7 is the last 7.x release. It fixes the Updates page, which in 7.7.6 crashes
-after **Check updates** on servers whose storage check reports no warnings; the
-first hop from 7.7.5 on servers with the containerd image store; the leftover
-`update.lock` after a command-line update; and Prepare for 8.0 on slower hosts. New
-Deepgram Voice Agent configurations default to the `gpt-4o-mini` Think model
-(existing settings are unchanged). `agent setup` no longer strips the quotes from
-`.env` values it did not change and applies the audio transport you choose, and
-transcript search finds non-English text. It replaces 7.7.6 as the stepping stone to AVA
-8.0 and keeps the 7.x Compose layout, services, account format and data. Review the
-[migration notes](MIGRATION.md#v776-to-v777) and the
-[release validation](baselines/golden/v7.7.7-validation-matrix.md).
+This interim release corrects the maintained v7.7.6 behaviour while preserving
+the 7.x Compose layout. Upstream v7.7.7 changes and the AVA 8 migration are
+outside this release. Read the [release notes](releases/v7.7.6.1.md) and
+[validation matrix](baselines/golden/v7.7.6.1-validation-matrix.md) first.
 
-**From 7.7.6.** On most servers the 7.7.6 Updates page crashes before you can start
-an update, so use the command line:
+1. Keep a verified private recovery point for the installation, configuration,
+   databases, model volumes and pending PBX probe journals. Follow the existing
+   [backup procedure](#0-record-local-changes-and-take-a-backup).
+2. Block new calls and verify zero active calls, channels, sessions and playbacks.
+   Preserve working STT and TTS configuration when installing the exact reviewed
+   source and images.
+3. Use the versioned recovery bootstrap or maintained update preview only after
+   the v7.7.6.1 tag and artifacts have been published. The recovery setting is
+   AAVA_RECOVERY_REF=v7.7.6.1. A missing tag or asset is a reason to stop; do not
+   substitute a branch or another release.
+4. Keep scheduling stopped while configuring remote PBX media. Recreate Engine
+   and Admin together after protected environment changes, reselect saved
+   consent/voicemail prompts, and qualify the exact route and shipped dialplan.
+5. Verify services, image revisions, STT and TTS, then the no-call media checks
+   and caller-heard cases in the validation matrix before resuming admissions.
+   A cached successful Start does not prove concurrent cold fetch.
 
-1. Keep a private, coherent backup of settings, credentials, databases, model
-   volumes and local changes. Review the existing [backup procedure](#0-record-local-changes-and-take-a-backup).
-2. Block new calls in the PBX and wait for current calls to finish. Keep new calls
-   blocked throughout update and verification.
-3. Open a shell on the AVA host, change to the installation directory and run:
-
-   ```bash
-   agent update --ref v7.7.7
-   ```
-
-   Review the preview and confirm. The update backs up, checks out `v7.7.7`,
-   rebuilds the three images and recreates the services; on the test server this
-   took about eleven minutes.
-4. Run `agent check` and `agent version`; the version must report 7.7.7.
-5. Hard-refresh the browser, open **System → Updates** and click **Check updates**.
-   The page must stay up and show the preview. Make a test call before resuming
-   normal admissions, then open **Prepare for 8.0**.
-
-If your 7.7.6 page does stay up (it does when the storage check reports a warning),
-**System → Updates → Check updates → choose the 7.7.7 target** is equivalent.
-
-**From 7.7.5 or older.** Follow the 7.7.6 procedure below with `v7.7.7` as the
-target wherever `v7.7.6` is named: choose the 7.7.7 target on the Updates page, or
-set `AAVA_RECOVERY_REF=v7.7.7` in the
-[target-versioned recovery bootstrap](UPGRADE_7_7_6.md#first-hop-776). The standalone
-recovery help pins `AAVA_RECOVERY_REF=v7.7.7`. Hosts with the containerd image store
-(Docker 28 and later, including FreePBX 17) now get a warning instead of the 7.7.6
-first-hop refusal; if the preview says the filesystem that holds `/var/lib` is too
-small, [grow it](BUILD_TROUBLESHOOTING.md#grow-the-filesystem-that-holds-varlib)
-first.
-
-## Upgrade to v7.7.6 (Existing Checkout)
-
-7.7.6 prepares a 7.x installation for the later 8.0 upgrade. It keeps the 7.x
-Compose layout, services, account format and data. It does not perform the 8.0
-migration. Review [migration notes](MIGRATION.md#v775-to-v776) and the
-[candidate validation status](baselines/golden/v7.7.6-validation-matrix.md).
-
-The v7.7.6 tag and artifacts are not available until the maintainer publishes
-this candidate. The commands below require that publication. A maintainer-directed
-candidate evaluation uses **Updates → Advanced → release/7.7**, on the exact
-reviewed maintenance-branch head. If the old page cannot discover that branch, use the
-[target-versioned CLI fallback](UPGRADE_7_7_6.md#source-775-cli-fallback). Do not substitute `main`.
-
-1. Keep a private, coherent backup of settings, credentials, databases, model
-   volumes and local changes. Review the existing [backup procedure](#0-record-local-changes-and-take-a-backup).
-2. Block new calls in the PBX and wait for current calls to finish. Keep new calls
-   blocked throughout update and verification.
-3. In **System → Updates**, click **Check updates**, choose the verified 7.7.6
-   target and review its preview. Keep the Admin UI and host CLI update options on.
-   After 8.0 is published, choose **Advanced → release/7.7** first if you still run
-   7.7.5 or older; older Stable pages may offer 8.0 directly.
-4. Choose the local-change policy deliberately and start the update. For the host
-   CLI route from 7.7.5 or older, follow the complete
-   [target-versioned recovery bootstrap](UPGRADE_7_7_6.md#first-hop-776).
-   Select the verified `v7.7.6` tag after publication, or the reviewed `release/7.7`
-   head before tagging. The fetched script installs the selected target CLI and
-   updates with `--self-update=false`; the old installed CLI alone cannot supply
-   Admin’s preparation identity. Follow the guide’s stopped/unreadable-job guards.
-
-   A preflight refusal before checkout leaves source unchanged. A later failure
-   can leave source and running images different; follow the saved result and
-   [interrupted-update guidance](UPGRADE_7_7_6.md#follow-an-interrupted-update).
-   Web updates and rollback require
-   Docker 23 or later and supported storage/capacity. Upgrade Docker or follow the
-   refusal’s guarded host-CLI instructions; do not bypass an ownership or call guard.
-5. Hard-refresh the browser, verify the installed revision and services, and make
-   a test call before resuming normal admissions. Then open **Prepare for 8.0**.
-   Follow [the preparation guide](PREPARE_FOR_8.md); an unavailable 8.0 release is
-   expected until it is published.
-
-For an ownership refusal, use [Update file ownership](UPGRADE_7_7_6.md#update-file-ownership).
-The standalone recovery help pins `AAVA_RECOVERY_REF=v7.7.6`; a missing tag is a
-reason to stop and obtain the correct published instructions, not to substitute
-another release. Keep backups and the saved update job through verification.
+A preflight refusal leaves source unchanged. A later failure can leave source
+and running images different; use the saved update receipt and the existing
+[interrupted-update guidance](UPGRADE_7_7_6.md#follow-an-interrupted-update).
+This errata release does not authorise a storage-layout change or AVA 8 upgrade.
 
 ## Upgrade to v7.7.5 (Existing Checkout)
 
@@ -567,6 +503,181 @@ If you use **external/shared storage** for media (common on FreePBX), you may ha
 sudo ./preflight.sh --apply-fixes
 ```
 
+#### Outbound prompts when Asterisk is on another host
+
+Admin uploads are not automatically copied to a separate Asterisk server. Select
+one delivery contract before using outbound consent or voicemail prompts:
+
+1. `AAVA_REMOTE_MEDIA_MODE=local`: use this only when PBX and Ava share one host
+   but ARI is addressed through a non-loopback interface. Ordinary loopback installs
+   may leave the setting unset.
+2. `AAVA_REMOTE_MEDIA_MODE=shared`: for a source checkout, mount Ava's
+   `asterisk_media/ai-generated` directory at the PBX's
+   `/var/lib/asterisk/sounds/ai-generated`. The standalone Docker package instead
+   stores uploads in its `ava-media` named volume, mounted at
+   `/mnt/asterisk_media` in Admin. Share that volume's `ai-generated` directory,
+   or replace the `ava-media` mounts in every Compose service that uses it with
+   the same explicit shared bind mount. The package's host `asterisk_media`
+   directory is not the named volume. Verify the effective mounts with
+   `docker compose config` before copying or sharing media. Campaign start
+   plays the exact selected URI on an empty ARI holding bridge and waits for it to
+   finish. For `sound:ai-generated/` prompts it also requires the local Ava file.
+   If a prompt is missing, check Ava's mount and file permissions, then confirm the
+   `ai-generated/<basename>` sound ID plays on the PBX.
+3. `AAVA_REMOTE_MEDIA_MODE=http`: load `res_http_media_cache`, `res_curl`, and
+   `func_curl` on Asterisk, set
+   `AAVA_PBX_MEDIA_BASE_URL` to the Ava URL the PBX can reach (including
+   `/api/pbx-media`), and set a random `AAVA_PBX_MEDIA_SIGNING_KEY` of at least
+   32 characters. Ava returns a per-file signed URI; the signing key is never sent.
+   Confirm the effective Asterisk `astcachedir` exists and is writable by the
+   Asterisk service account. `res_http_media_cache` creates `bucket-XXXXXX`
+   temporary files there before making an HTTP request, so an absent or unwritable
+   cache directory fails playback even when the signed URL is reachable. Ava binds
+   each signed media URL to the file's SHA-256 revision and serves that immutable
+   cache key with a long lifetime. Replacing a fixed-name default prompt therefore
+   creates a new URL instead of reusing stale cached content. Before replacing one,
+   pause every affected campaign and wait for its active calls to finish. Replace the
+   prompt, reselect and save it in each campaign, then run Start again so the campaign
+   stores and qualifies the new URL.
+
+   If the PBX reaches Ava through an HTTP proxy, configure both Asterisk HTTP
+   clients. `res_http_media_cache.conf` controls media playback, while the
+   read-only `CURL()` route check uses `func_curl` and the independent global
+   options in `res_curl.conf` (`proxy`, `proxytype`, `proxyport`, and
+   `proxyuserpwd` when required). In that configuration, `res_config_curl` loads
+   and reloads those global options; loading `func_curl` alone does not apply them.
+   Reload `res_config_curl.so` after changing those global proxy settings. Ava
+   does not require a global header or timeout change: on its temporary channel
+   it sets `CURLOPT(header)=no`, verifies the numeric readback `0`, and requires
+   the complete signed, short-lived, `no-store` marker body. The separate media
+   playback check verifies completion of the exact saved URI, which may be cached. Ava's ARI
+   request timeout only bounds the client wait; it does not cancel Asterisk's
+   synchronous `CURL()` operation. On the temporary probe channel, Ava writes
+   `CURLOPT(httptimeout)`, reads it back, and then calls `CURL()`. This is a
+   channel-scoped bound, not a PBX-wide option change, and Asterisk should retain
+   its hardened `live_dangerously=no` default. A proxy
+   configured for only one module can make
+   playback work while Campaign Start rejects the route, or make the route check
+   pass while playback fails. Reload the affected modules according to the PBX's
+   operating procedure. A successful marker plus warm playback does not prove
+   that a new media download works through the independently configured media
+   backend. Repeat cold-media acceptance after proxy, PBX or route changes.
+
+   Existing endpoint paths that contain literal commas or parentheses remain
+   valid. Ava preserves that media base and percent-encodes those delimiters only
+   in the internal `CURL()` route-probe URL.
+
+Before rotating `AAVA_PBX_MEDIA_SIGNING_KEY`, stop affected campaigns and let
+active calls finish. After changing `AAVA_REMOTE_MEDIA_MODE` in either direction,
+changing `AAVA_PBX_MEDIA_BASE_URL`, or rotating the key, keep scheduling stopped
+and force-recreate `admin_ui` and `ai_engine` together from the same current
+project `.env`. The supported release updater and the manual upgrade command in
+this guide recreate both services before scheduling resumes. Then reselect or
+reupload every enabled consent and voicemail prompt in every campaign, save the
+resulting URI, and run Start again. Admin reads these media settings from the
+project `.env` for each operation, while Engine uses its container startup
+environment; do not save a new URI while Engine still has an older environment.
+Restarting the containers does not rewrite saved campaign URIs; do not recreate
+from an older `.env` after saving newly signed URIs.
+
+Deleting a prompt or rotating the signing key revokes future origin fetches; it
+does not erase bytes Asterisk already cached under an old immutable URI. When
+immediate removal is required, stop the affected campaigns, let active calls
+finish, remove the exact old entry through the PBX's supported media-cache
+procedure, and then reselect and save the replacement prompt. Do not treat key
+rotation alone as a purge of a managed PBX cache.
+
+The supported Compose deployment loads the same project `.env` into both
+`admin_ui` and `ai_engine`. Custom deployments must provide
+`AAVA_REMOTE_MEDIA_MODE`, `AAVA_PBX_MEDIA_BASE_URL`, and the matching media
+settings to both services before scheduling is enabled. The Engine uses that
+configured origin in effective HTTP mode to identify and pause obsolete Ava-owned
+signature-only URLs. An unused HTTP base URL in local/shared mode does not enable
+that classification, and an unrelated host is not classified merely by its path.
+
+The v7.7.6.1 HTTP format places the content revision in the URL path. If an
+earlier pre-release candidate saved a signature-only `/api/pbx-media/<file>` URL,
+the Engine atomically pauses that running campaign before it can lease another lead.
+Reselect and save the campaign's consent and voicemail prompts, then run Start again.
+Start rejects the pre-release URL rather than silently playing an unversioned cached
+file, including after a container restart. This one-time reselection is required
+for that pre-release candidate format even when the media mode, origin, and signing
+key did not change.
+
+PBX ARI host, port, scheme and credential changes take effect from the container
+startup environment. Recreate the Admin UI and Engine together after changing
+them; Campaign Start intentionally probes the same startup snapshot used by the
+running Engine rather than following an un-applied `.env` edit.
+
+For remote shared and HTTP modes, campaign start creates empty ARI holding bridges,
+waits for Asterisk to finish each enabled prompt, and removes the playbacks and bridges
+before dialing. Each enabled prompt is checked and cleaned up serially under one
+100-second deadline, with time reserved for cleanup of both prompts. HTTP checks use Asterisk's read-only `CURL()` function to fetch a
+short-lived signed text marker on a temporary internal ARI channel created without
+dialing; both assigned Local-channel IDs are removed afterward. This avoids adding a
+probe file to the media cache. Start then plays the exact saved immutable media
+URI used by calls. This playback may use cached bytes. The resulting guarantee is:
+Ava validated the selected content revision, the PBX freshly fetched the route
+marker, and playback of that saved URI completed. It is not proof of a fresh
+media download on every Start.
+The 20-second prompt playback budget leaves ten seconds of the Engine's
+30-second confirmation window for fetch and playback setup; a successful Start checks
+the route but cannot guarantee that a later network fetch will complete in the same
+time. Keep a 120-second-or-longer proxy request path. This qualifies the selected media
+route without originating a call.
+
+### Remote-media compatibility and probe recovery
+
+Asterisk's HTTP media-cache implementation must pass both simultaneous **cold**
+retrieval and warm overlapping playback of the same immutable URI. Asterisk
+22.12.0's `ast_media_cache_retrieve()` duplicate-cold-fetch branch can return
+success without copying the winning cached pathname into its output. A long
+cache lifetime or an Admin-only mutex does not repair this PBX-side defect. Do
+not qualify HTTP mode on that implementation without a corrected PBX build and
+cold/overlap acceptance; no newer version is presumed fixed. See the
+[pinned Asterisk source](https://github.com/asterisk/asterisk/blob/22.12.0/main/media_cache.c)
+and [upstream media-cache issue](https://github.com/asterisk/asterisk/issues/1689).
+
+For no-call acceptance, use isolated no-dial probe functions and require exact
+`PlaybackFinished` success, then absence of every owned channel, bridge and
+playback. Campaign Start/Pause is not a no-call test: a started campaign may dial.
+After a cold single playback, test simultaneous retrieval of a different, never
+previously fetched URI, and warm overlap separately. Record the PBX build and
+cache state. A warm pair alone cannot exercise the cold race. The complete URI
+(including origin, revision, filename and signature) is the cache identity;
+changing any component may create another entry. There is no promised absolute
+cache-size bound or automatic purge on restart. Use the PBX's supported cache
+maintenance for exact obsolete entries after their campaigns/calls have stopped.
+
+Before any probe creation, Admin saves private ownership records under
+`PROJECT_ROOT/data/pbx-probes`. The maintained Compose file bind-mounts that
+project directory, so records survive container replacement. Keep this directory
+with the recovery export and share it between Admin workers; never make it
+public or delete it as a cache. Records contain exact resource IDs, a unique app,
+a target identity digest, generation and lifecycle, but no ARI credentials or
+signed media URLs. A live worker retains a per-record lock. The next qualification
+reconciles unlocked records after a worker exits; it cannot reap another live
+worker's resources.
+
+A local HTTP timeout does not prove remote creation stopped. Cleanup closes the
+probe event stream, keeps deleting its exact channel IDs while waiting for the
+unique Stasis application to disappear, then confirms both channel IDs absent.
+Bridge/playback creation is tracked separately: an ambiguous create followed by
+an early 404 remains unresolved. Qualification remains blocked until the exact
+effect can be observed and deleted, or an operator verifies that the original
+PBX process epoch ended and resolves that record. Never clear a record merely to
+retry Start, and never replay its creation. Back up the private record before any
+operator reconciliation; retain the observed PBX identity, resource absence and
+epoch evidence with that action.
+
+Keep the media endpoint on a trusted LAN/VPN or behind TLS. A remote campaign is
+refused when its prompt cannot be resolved through the selected contract. If a
+reverse proxy fronts this endpoint, redact the `signature` query parameter from
+its access logs; Ava applies the same redaction to its Uvicorn access log. Asterisk
+22 can include a failed media URI in warning output, so restrict PBX log access and
+redact the `signature` query parameter before forwarding, exporting, or sharing
+those logs.
+
 Tip: `--persist-media-mount` is available as a troubleshooting/verification helper when bind-mount mode is used:
 
 ```bash
@@ -779,7 +890,6 @@ Before you begin, ensure your system meets the following requirements:
 - **Docker**: Latest stable version of Docker and Docker Compose. Podman is community-supported (aliased as `docker`) but not officially tested.
 - **Git**: Required to clone the project repository.
 - **Network Access**: Your server must be able to make outbound connections to the internet for Docker image downloads and API access to AI providers.
-- **Storage on FreePBX 17**: FreePBX 17 keeps Docker's containerd image store on the `/var` volume, which is 19 GiB by default. Before installing, run `df -h /var` and make sure there is room for the service images and later updates (up to 25 GiB for an update with all services; 17 GiB with the default CPU Local AI profile). If it is too small, [grow the filesystem that holds /var/lib](BUILD_TROUBLESHOOTING.md#grow-the-filesystem-that-holds-varlib) first.
 
 ### Prerequisite checks
 

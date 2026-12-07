@@ -41,11 +41,11 @@ usage() {
 Usage:
   sudo bash scripts/update-recover.sh [options]
 
-For a stuck upgrade, use a verified corrected 7.7.x or 8.x release or RC tag
-from the upgrade guide. Choose 7.7.7 for the first hop or 8.x for the major hop.
+For a stuck upgrade, use a verified corrected 7.7.6 or 8.x release or RC tag
+from the upgrade guide. Choose 7.7.6 for the first hop or 8.x for the major hop.
 Do not use the v7.7.5 script or substitute main. If no corrected tag is
-available, stop and get upgrade help. Run this only after v7.7.7 is published:
-  AAVA_RECOVERY_REF=v7.7.7
+available, stop and get upgrade help. Run this only after v7.7.6.1 is published:
+  AAVA_RECOVERY_REF=v7.7.6.1
   AAVA_RECOVERY_STATUS=0
   AAVA_RECOVERY_SCRIPT="$(mktemp)" &&
     curl -fsSL "https://raw.githubusercontent.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/${AAVA_RECOVERY_REF}/scripts/update-recover.sh" -o "${AAVA_RECOVERY_SCRIPT}" &&
@@ -1274,10 +1274,10 @@ prompt_local_changes_if_needed() {
 resolve_latest_release() {
   local latest=""
   if command -v curl >/dev/null 2>&1; then
-    latest="$(curl -fsSL --connect-timeout 20 --max-time 300 --retry 3 https://api.github.com/repos/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases/latest \
+    latest="$(curl -fsSL --connect-timeout 20 --max-time 300 --retry 3 https://api.github.com/repos/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/releases/latest \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   elif command -v wget >/dev/null 2>&1; then
-    latest="$(wget -q --timeout=60 --tries=3 -O- https://api.github.com/repos/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases/latest \
+    latest="$(wget -q --timeout=60 --tries=3 -O- https://api.github.com/repos/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/releases/latest \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   else
     die "curl or wget is required to resolve --ref latest"
@@ -1331,7 +1331,7 @@ install_release_cli() {
   local binary_name base_url binary_path sums_path expected actual
   install_dir="$(dirname "${AGENT_BIN}")"
   binary_name="$(release_binary_name)"
-  base_url="https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases/download/${version}"
+  base_url="https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/releases/download/${version}"
   TEMP_CLI_DIR="$(mktemp -d /tmp/aava-cli-install.XXXXXXXXXX)" || die "failed to create private CLI install directory"
   chmod 0700 "${TEMP_CLI_DIR}" || die "failed to secure private CLI install directory"
   binary_path="${TEMP_CLI_DIR}/${binary_name}"

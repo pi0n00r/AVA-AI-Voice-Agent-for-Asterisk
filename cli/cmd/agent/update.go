@@ -64,7 +64,7 @@ var (
 	gitSafeDirectory     string
 )
 
-var semverTagRe = regexp.MustCompile(`^(v)?([0-9]+\.[0-9]+\.[0-9]+)$`)
+var semverTagRe = regexp.MustCompile(`^(v)?([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)$`)
 
 func normalizeSemverTagRef(ref string) (string, bool) {
 	r := strings.TrimSpace(ref)
@@ -302,7 +302,7 @@ func runUpdate() (retErr error) {
 			return errors.New("the reserved update target is unavailable locally")
 		}
 	} else {
-		targetSHA, err = gitRevParseCommit(targetRev)
+		targetSHA, err = gitRevParse(targetRev)
 		if err != nil {
 			return err
 		}
@@ -629,22 +629,10 @@ func acquireUpdateLock(repoRoot string) (func(), error) {
 		_ = f.Close()
 		return nil, errors.New("another agent update or rollback is already running")
 	}
-	// A finishing run removes the file below; a lock taken on an entry that was
-	// unlinked between open and lock would not exclude the next acquirer.
-	held, heldErr := f.Stat()
-	current, currentErr := os.Stat(lockPath)
-	if heldErr != nil || currentErr != nil || !os.SameFile(held, current) {
-		unlockUpdateFile(f)
-		_ = f.Close()
-		return nil, errors.New("another agent update or rollback is already running")
-	}
 	_ = f.Truncate(0)
 	_, _ = f.Seek(0, 0)
 	_, _ = f.WriteString(fmt.Sprintf("pid=%d started_at=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339)))
 	return func() {
-		// Keep the lock inode stable. The shell rollback runner opens this same
-		// path before flocking it; unlinking here could let that runner lock the
-		// old inode while another Go updater creates and locks a new one.
 		unlockUpdateFile(f)
 		_ = f.Close()
 	}, nil
@@ -707,9 +695,9 @@ func runUpdatePlan(ctx *updateContext) error {
 		rev = updateRef
 	}
 	if frozen != "" {
-		rev = frozen
+		rev = frozen + "^{commit}"
 	}
-	newSHA, err := gitRevParseCommit(rev)
+	newSHA, err := gitRevParse(rev)
 	if err != nil {
 		return err
 	}
@@ -749,7 +737,7 @@ func runUpdatePlan(ctx *updateContext) error {
 		return retryErr
 	}
 
-	resources := &resourcePreflightReport{Warnings: []string{}}
+	resources := &resourcePreflightReport{}
 	if err := checkPlannedUpdateResources(ctx, resources); err != nil {
 		return fmt.Errorf("Update resource preview refused before checkout: %w", err)
 	}
@@ -1732,16 +1720,6 @@ func gitShowTopLevel() (string, error) {
 
 func gitRevParse(ref string) (string, error) {
 	out, err := runGitCmd("rev-parse", ref)
-	if err != nil {
-		return "", fmt.Errorf("git rev-parse %s failed: %w", ref, err)
-	}
-	return strings.TrimSpace(out), nil
-}
-
-// gitRevParseCommit resolves ref to the commit it points at. Release tags are
-// annotated, so a plain rev-parse would name the tag object instead.
-func gitRevParseCommit(ref string) (string, error) {
-	out, err := runGitCmd("rev-parse", "--verify", ref+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("git rev-parse %s failed: %w", ref, err)
 	}

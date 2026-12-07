@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "project": "Ava",
-  "release": "7.7.5.7",
-  "sourceCommit": "f766cab5a9dec020007cc804d8c9739d6602bacd",
-  "sourceTree": "56bff7b463170f282b1ca3b31d90eebdc2d90c1f",
-  "reconstructionBoundaryCommit": "7dcb5b1",
-  "upstreamBaseCommit": "62737b16d72a7f4bf374919b85eba8157079afa9",
+  "release": "7.7.6.1",
+  "sourceCommit": "c81dae80280e0e402fad84d90ff2e03fa39531ea",
+  "sourceTree": "b69891442a5cfdd4ffed40d2f680d8bb3aa5482e",
+  "reconstructionBoundaryCommit": "ac59ca088cacd76d71291bf9bec6827c104f913f",
+  "upstreamBaseCommit": "64df6909c865da3c067d4bc639b40241852339b5",
   "provenanceBridgeCommit": "4546da569ff13e07976a0cb34c1953a1b71a89dc",
   "upstreamLicense": "MIT",
   "fleetAdditionsLicense": "AGPL-3.0-or-later",
@@ -20,6 +20,46 @@
     "upstreamLineageConnected": true,
     "reconstructedSnapshotExactUpstreamCommitKnown": false,
     "humanCallAcceptance": false,
-    "messageDepositDeliveryAcceptance": false
-  }
+    "messageDepositDeliveryAcceptance": false,
+    "productionDeployment": false,
+    "stablePromotion": false
+  },
+  "sourceIdentityScope": "last code-bearing commit before release metadata",
+  "restoredFleetFixes": [
+    {
+      "commit": "6ffb1218c532a62e385b23c419e6841ac9881fa1",
+      "originalCommit": "6c7fb78f1164ee1c1f65b04868af456057ea6680"
+    },
+    {
+      "commit": "ca934b728f56d912fce93ad775dbd504961d110f",
+      "originalCommit": "ee45a2183894cbd2e4d31a6e408f9e4a745c14e3"
+    },
+    {
+      "commit": "d565f2910aeef854af81df81990679103df827fe",
+      "originalCommit": "d34027e08c742809a32cbfb4a4713f070a5b316e"
+    },
+    {
+      "commit": "9ecc7e9c28f0e3538bbab48dd8c90e6729c8b15f",
+      "originalCommit": "63955c49f1a9cc1a73e3e6634c0a058653454ebb"
+    },
+    {
+      "commit": "746bcda088e299d7fe6581505eee409eff37f4c1",
+      "originalCommit": "8237a48838abd7e897035cf893719a775b94a524"
+    },
+    {
+      "commit": "2c703c2f7250d847bcc806f1bdb3aac54f227b3d",
+      "originalCommit": "2218ccdf3e5e78e49268f8d19c1c53c0b242b346"
+    },
+    {
+      "commit": "d4b8f3e3a2432e92d3b75e42405255f7f92cf248",
+      "originalCommit": "a9a6e5902de9579a197c9cd2765ae0d786fdc7bb"
+    }
+  ],
+  "reviewCorrectionCommits": [
+    "3cb74b17202fda470b3a5f0650066be2b543e2c3",
+    "57e6327cfc3b08329b39a48f050a297b59c5b1c5",
+    "c81dae80280e0e402fad84d90ff2e03fa39531ea"
+  ],
+  "status": "candidate_source_review_pending",
+  "excludedUpstreamRelease": "7.7.7"
 }

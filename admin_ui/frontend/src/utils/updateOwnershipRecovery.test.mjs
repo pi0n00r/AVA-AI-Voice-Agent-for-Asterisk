@@ -43,8 +43,6 @@ describe('release-stage recovery commands', () => {
     it.each([
         ['v7.7.6', '7.7.6'],
         ['v7.7.6-rc.1', '7.7.6'],
-        ['v7.7.7', '7.7.6'],
-        ['v7.7.10-rc.1', '7.7.6'],
         ['v8.0.0', '8'],
         ['v8.1.0-rc.2', '8'],
         ['main', null],
@@ -183,7 +181,7 @@ describe('real filesystem minimal-repair refusals', () => {
 });
 
 it('pins the actual selected maintenance branch or published tag without accepting arbitrary shell text', () => {
-    for (const ref of ['release/7.7','v7.7.6','v7.7.6-rc.1','v7.7.7']) {
+    for (const ref of ['release/7.7','v7.7.6','v7.7.6-rc.1']) {
         expect(ownershipRecoveryTemplate('7.7.6',ref)).toContain(`AAVA_RECOVERY_REF='${ref}'`);
     }
     expect(ownershipRecoveryTemplate('7.7.6',"v7.7.6'; touch /tmp/unsafe")).toContain("AAVA_RECOVERY_REF='release/7.7'");
