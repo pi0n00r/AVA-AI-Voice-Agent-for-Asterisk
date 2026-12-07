@@ -233,6 +233,18 @@ AAVA_REPO='/REPLACE_WITH_CONFIRMED_INSTALLATION_PATH'
 )
 ```
 
+### Prepare external storage before the first hop
+
+A 7.7.5 checkout may lack the storage probe requested by a newer update. Obtain
+the exact cli/internal/updatepreflight/probe.py from the verified maintained
+target release, inspect it, and run its --prepare-external-storage action from
+the confirmed installation directory through the host's approved administrator
+route. Use the maintained pi0n00r/AVA-AI-Voice-Agent-for-Asterisk source, not an
+unrelated upstream branch. The probe must report verified evidence before the
+update can use it; reprepare after Docker/containerd restart or mount changes.
+The storage exception remains limited to the fleet's existing forward 7.7.6
+errata hop. This import does not widen it to all later 7.7 releases.
+
 ### Major hop: 8.x
 
 ```bash

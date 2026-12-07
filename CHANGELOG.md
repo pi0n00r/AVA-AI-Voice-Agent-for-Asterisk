@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Selected upstream fixes
 
+- Clarify storage refusals: fetch the probe from the verified maintained target when absent, and remediate the actual filesystem without relocating a live containerd store. Preserve the existing forward-only errata exception (selected from upstream #950).
+
 - Use the upstream corrected Deepgram Think default for new provider configurations while preserving explicit saved model selections (upstream #953).
 
 - Call-history search matches decoded spoken text across languages and quoted phrases without matching stored JSON field names; existing rows need no migration (upstream #958).

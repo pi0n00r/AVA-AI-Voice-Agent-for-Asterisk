@@ -332,9 +332,10 @@ def assess(required, measured):
         if available < need:
             raise Refusal(
                 f"Update preflight: external containerd filesystem {next((x.get('mount_point', str(device)) for x in external if x['device'] == device), str(device))} has {available // G} GiB available; "
-                f"this update needs {(need + G - 1) // G} GiB there. Expand that verified store filesystem "
-                "or plan relocation of the containerd store to a sufficiently large filesystem, then repeat preflight. "
-                "See docs/BUILD_TROUBLESHOOTING.md. DockerRootDir free space does not establish containerd capacity; "
+                f"this update needs {(need + G - 1) // G} GiB there. Grow the filesystem that holds /var/lib "
+                "(on FreePBX 17 this is the /var logical volume, which also holds the containerd store), then repeat preflight. "
+                "Do not move a live store. See docs/BUILD_TROUBLESHOOTING.md#grow-the-filesystem-that-holds-varlib. "
+                "DockerRootDir free space does not establish containerd capacity; "
                 "no build or update started."
             )
     if required["local_ai"]:
@@ -876,9 +877,11 @@ def external_containerd(info):
 
 def external_refusal():
     return ExternalEvidenceUnavailable(
-        "External containerd capacity is not verified. On the native Linux Docker host, "
-        "from the AVA installation directory run `sudo python3 cli/internal/updatepreflight/probe.py "
-        "--prepare-external-storage` (root required), then retry. Reprepare after Docker "
+        "External containerd capacity is not verified. On the native Linux Docker host, first fetch "
+        "`cli/internal/updatepreflight/probe.py` from the target release ref (a 7.7.5 checkout does not "
+        "contain it), then from the AVA installation directory run `sudo python3 <downloaded probe.py> "
+        "--prepare-external-storage` (root required) and retry. See "
+        "docs/UPGRADE_7_7_6.md#prepare-external-storage-before-the-first-hop. Reprepare after Docker "
         "or containerd restarts or storage mount changes. No update/build started; "
         "do not substitute an operator-supplied store path."
     )
