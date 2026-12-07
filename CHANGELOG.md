@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.8.0] - 2026-12-06
+
+Maintained-fork feature release based on upstream `v7.7.7`. The minor-version
+bump reflects the new remote-PBX media delivery contract, campaign safety
+semantics, and acceptance requirements. It keeps the GPU Kokoro,
+batch STT fallback, deployment, privacy, and recovery improvements,
+while excluding the post-tag AVA 8 feature stream.
+
+### Fixed
+
+- Outbound consent and voicemail media now fail closed when Asterisk runs on a separate host: operators must select shared PBX sounds or the signed HTTP media route, and campaign start completes each enabled prompt on an isolated holding bridge before dialing. HTTP checks freshly fetch a signed route marker, then play the exact immutable saved prompt URI; media playback may use the PBX cache, while uploads refuse recordings that cannot complete inside the bounded Start request. Start also rejects concurrent campaign, pending-lead, delivery-configuration, or prompt-content changes. The final dialing transaction rechecks the calling window and lease ownership after endpoint discovery. Pre-attempt lease recovery occurs inside Admin Start's final transaction, and concurrent schema migrations serialize before observing columns. Probe ownership survives worker failure in a private journal; unresolved remote effects block qualification. Media-reader capacity remains owned through process creation, pipe drainage and reaping, and timeouts return retryable 503. The Admin upload API no longer reports a PBX-local URI for a file written only on the Ava host.
+- Outbound dialer post-answer safety-net channel variable writes now use tri-state ARI status verification (`ARIClient.set_channel_var_result`) with bounded read-back reconciliation and single-retry recovery instead of fire-and-forget `try/except` writes (#614). Required variables (`AAVA_OUTBOUND`, `AAVA_ATTEMPT_ID`, Agent routing `AI_AGENT`/`AI_CONTEXT`, `AAVA_VM_ENABLED`, `AAVA_CONSENT_ENABLED` for both enabled and disabled consent, and `AAVA_CONSENT_TIMEOUT`/`AAVA_CONSENT_PLAYBACK` when consent is enabled — with explicit read-back confirmation on `AAVA_CONSENT_ENABLED="1"`) fail closed without entering AMD or starting an AI session when rejected or unconfirmed; channel disappearance (`404`) aborts fail-closed across all tiers; recoverable metadata (`AAVA_CAMPAIGN_ID`, `AAVA_LEAD_ID`, `AAVA_OUTBOUND_PHONE`) hydrates from SQLite on HUMAN attach. On `outbound_amd` return, the engine now recovers the immutable attempt routing selector and namespace across restarts, failing closed for legacy attempts that lack the namespace, enforces enabled consent fail-closed against `skipped`/empty results, verifies HUMAN routing refresh before attach, and routes `continueInDialplan` rejections and `consent_denied`/`consent_timeout` through idempotent terminal cleanup with hangup retries. The safety-net verification logs omit variable values, phone numbers, and lead names; signed media query strings and playback response bodies are omitted from the ARI media logs.
+
 ### Added
 
 - Optional `docker-compose.llama-moe.yml` overlay for running a large Mixture-of-Experts LLM (for example Qwen3-30B-A3B) on a small GPU with the official llama.cpp server: attention on the GPU, expert weights in system RAM (`--n-cpu-moe`), used as an OpenAI-compatible LLM in a modular pipeline. See the [upstream v7.7.7 local-only guide](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/blob/v7.7.7/docs/LOCAL_ONLY_SETUP.md#optional-large-moe-models-on-a-small-gpu). Nothing changes unless the overlay is used.

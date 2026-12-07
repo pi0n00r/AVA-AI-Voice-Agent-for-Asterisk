@@ -22,7 +22,7 @@ def versions(tmp_path):
     path = tmp_path / 'admin_ui/backend/main.py'
     path.parent.mkdir(parents=True)
     commits = {}
-    for version in ['7.7.5', '7.7.6', '7.7.7', '7.7.12', '8.0.0']:
+    for version in ['7.7.5', '7.7.6', '7.7.7', '7.7.12', '7.8.0', '8.0.0']:
         path.write_text(f'app = FastAPI(version="{version}")\n')
         git(tmp_path, 'add', '.')
         git(tmp_path, 'commit', '-qm', version)
@@ -32,7 +32,7 @@ def versions(tmp_path):
 
 
 @pytest.mark.parametrize('source,target,expected', [
-    ('7.7.5','7.7.6',True),('7.7.5','7.7.7',True),('7.7.5','7.7.12',True),
+    ('7.7.5','7.7.6',True),('7.7.5','7.7.7',True),('7.7.5','7.7.12',True),('7.7.5','7.8.0',True),
     ('7.7.5','7.7.5',False),('7.7.5','8.0.0',False),('7.7.6','7.7.6',False),
 ])
 def test_hop_requires_actual_current_source_and_stepping_stone_target(versions, source, target, expected):

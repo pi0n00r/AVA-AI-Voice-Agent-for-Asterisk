@@ -22,6 +22,45 @@ def test_distribution_has_two_profiles_and_no_builds():
     assert all("build" not in service for service in services.values())
 
 
+def test_engine_and_admin_share_project_environment():
+    compose = yaml.safe_load((BUNDLE / "compose.yaml").read_text(encoding="utf-8"))
+    services = compose["services"]
+
+    assert services["ai_engine"]["env_file"] == [".env"]
+    assert services["admin_ui"]["env_file"] == [".env"]
+    media_settings = {
+        "AAVA_REMOTE_MEDIA_MODE": "http",
+        "AAVA_PBX_MEDIA_BASE_URL": "https://voice.example.invalid/ava/media",
+        "AAVA_PBX_MEDIA_SIGNING_KEY": "fixture-signing-key",
+    }
+    effective = {}
+    for service_name in ("ai_engine", "admin_ui"):
+        raw_overrides = services[service_name].get("environment", {})
+        if isinstance(raw_overrides, dict):
+            override_names = set(raw_overrides)
+            override_values = dict(raw_overrides)
+        else:
+            entries = [str(item) for item in (raw_overrides or [])]
+            override_names = {
+                entry.split("=", 1)[0] for entry in entries if entry
+            }
+            override_values = {
+                name: value
+                for entry in entries
+                if "=" in entry
+                for name, value in [entry.split("=", 1)]
+            }
+        assert set(media_settings).isdisjoint(override_names)
+        resolved = {**media_settings, **override_values}
+        effective[service_name] = {
+            setting: resolved[setting] for setting in media_settings
+        }
+    assert effective == {
+        "ai_engine": media_settings,
+        "admin_ui": media_settings,
+    }
+
+
 def test_every_published_port_is_explicitly_dual_stack():
     compose = yaml.safe_load((BUNDLE / "compose.yaml").read_text(encoding="utf-8"))
     for service in compose["services"].values():
@@ -36,6 +75,7 @@ def test_operator_configuration_is_env_only():
     readme = (BUNDLE / "README.md").read_text(encoding="utf-8")
     assert "configure `.env`" in readme
     assert "edit config/ai-agent.yaml" not in readme
+    assert "up -d --force-recreate ai_engine admin_ui" in readme
     assert (BUNDLE / ".env.example").is_file()
     assert (BUNDLE / "defaults" / "ai-agent.yaml").is_file()
 
@@ -181,6 +221,7 @@ def test_standalone_bundle_is_reproducible_complete_and_installable(tmp_path):
         assert "ava-docker-test/install.sh" in names
         assert "ava-docker-test/compose.yaml" in names
         assert "ava-docker-test/scripts/model_setup.sh" in names
+        assert package.extractfile("ava-docker-test/docs/INSTALLATION.md").read() == (ROOT / "docs/INSTALLATION.md").read_bytes()
         assert "ava-docker-test/PACKAGE-MANIFEST.sha256" in names
         assert "ava-docker-test/LICENSE" in names
         assert "ava-docker-test/.env" not in names

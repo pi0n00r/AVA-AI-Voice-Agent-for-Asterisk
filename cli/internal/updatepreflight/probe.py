@@ -96,9 +96,9 @@ def stepping_stone_hop(project, source_commit=None, target_commit=None):
             if len(found) != 1 or not isinstance(found[0], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", found[0]):
                 return False
             versions.append(found[0])
-        # Any 7.7.x stepping stone from 7.7.6 on qualifies; 8.x never does.
+        # Compatible 7.x stepping stones from 7.7.6 on qualify; 8.x never does.
         target = [int(part) for part in versions[1].split(".")]
-        return versions[0].split(".")[0] == "7" and target[0] == 7 and target[1] == 7 and target[2] >= 6
+        return versions[0].split(".")[0] == "7" and target[0] == 7 and target >= [7, 7, 6]
     except (OSError, ValueError, SyntaxError, RecursionError, subprocess.SubprocessError):
         return False
 
