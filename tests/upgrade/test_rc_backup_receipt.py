@@ -467,3 +467,33 @@ def test_missing_prepare_parent_is_never_created(tmp_path, monkeypatch, group_wr
     after = (root / "data").stat()
     assert (after.st_ino, after.st_mode, after.st_uid, after.st_gid) == (before.st_ino, before.st_mode, before.st_uid, before.st_gid)
     assert not chowns
+
+
+@pytest.mark.parametrize("release", ["v7.7.6", "v7.7.6.1"])
+def test_recovery_bundle_round_trips_through_both_identity_readers(tmp_path, release):
+    import importlib.util
+    import tarfile
+    from pathlib import Path
+    from scripts import build_prepare8_identity as builder
+    source = Path(__file__).resolve().parents[2]
+    identity = builder.build(source, release, "a" * 40)
+    archive = tmp_path / "recovery.tar.gz"
+    builder.bundle(source, identity, archive)
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(restored, filter="data")
+    expected = {key: value for key, value in identity.items() if key != "schema_version"}
+    assert receipt_module().load_tool_identity(restored) == expected
+    spec = importlib.util.spec_from_file_location("recovery_binding", source / "cli/internal/prepare8/receipt_binding.py")
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    assert reader.load_tool_identity(restored) == expected
+
+
+@pytest.mark.parametrize("release", ["v7.7", "v7.7.6.1.2", "v7.7.6.", "v7.7.6.1/other"])
+def test_recovery_identity_rejects_malformed_versions(release):
+    from pathlib import Path
+    from scripts import build_prepare8_identity as builder
+    with pytest.raises(ValueError):
+        builder.build(Path(__file__).resolve().parents[2], release, "a" * 40)

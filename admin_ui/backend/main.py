@@ -38,11 +38,14 @@ def _ensure_outbound_prompt_assets() -> None:
             dst = media_dir / dst_name
             if not src.exists():
                 continue
-            if dst.exists() and dst.stat().st_size == src.stat().st_size:
-                continue
             try:
+                # Seed only absent prompts. An operator-owned recording must
+                # survive image changes and signing-key rotations, at any size.
                 data = src.read_bytes()
-                dst.write_bytes(data)
+                with dst.open("xb") as output:
+                    output.write(data)
+            except FileExistsError:
+                continue
             except Exception:
                 continue
     except Exception:
@@ -115,7 +118,7 @@ if _is_remote_bind and _raw_jwt_secret in _placeholder_secrets:
         _uvicorn_host,
     )
 
-from api import config, system, live_status, wizard, logs, local_ai, ollama, mcp, calls, outbound, pbx_media, vicidial, tools, docs, custom_models, agents, support, pushover, speech  # noqa: E402
+from api import config, system, live_status, wizard, logs, local_ai, ollama, mcp, calls, outbound, vicidial, tools, docs, custom_models, agents, support, pushover, speech  # noqa: E402
 import auth  # noqa: E402
 from agents_store import AgentsStore  # noqa: E402
 
@@ -252,7 +255,6 @@ app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
 from api import upgrade_prep as upgrade_prep_api
 app.include_router(upgrade_prep_api.router, prefix="/api/upgrade-prep", tags=["preparation"])
 app.include_router(speech.router)
-app.include_router(pbx_media.router)
 
 # Protected routes
 app.include_router(config.router, prefix="/api/config", tags=["config"], dependencies=[Depends(auth.get_current_user)])
