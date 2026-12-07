@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "project": "Ava",
   "release": "7.8.0",
-  "sourceCommit": "2218ccdf3e5e78e49268f8d19c1c53c0b242b346",
-  "sourceTree": "709010faaa707f520feb93ced88bc6ccafd9e88c",
+  "sourceCommit": "a9a6e5902de9579a197c9cd2765ae0d786fdc7bb",
+  "sourceTree": "a7215660e483e1ba658cb88772546013af73496a",
   "reconstructionBoundaryCommit": "7dcb5b1",
   "upstreamBaseCommit": "b5713907f578fb89f59111822e213022d487b23a",
   "provenanceBridgeCommit": "4546da569ff13e07976a0cb34c1953a1b71a89dc",
@@ -28,5 +28,5 @@
     "https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk",
     "https://github.com/pi0n00r/Ava"
   ],
-  "sourceIdentityScope": "Corrected code through PR61 probe settlement, consent and routing ownership before this metadata commit; immutable image and package receipts bind their complete final build commit."
+  "sourceIdentityScope": "Complete PR61 full-review correction code before this metadata commit; immutable packages and images bind their final build commit. Human-call acceptance remains false."
 }
