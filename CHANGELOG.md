@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Selected upstream fixes
 
+- Call-history search matches decoded spoken text across languages and quoted phrases without matching stored JSON field names; existing rows need no migration (upstream #958).
+
 - Updates preview handles a storage result with no warnings; the CLI emits an explicit empty warnings array (upstream #941).
 
 - Update the development-only cross-spawn dependency to 7.1.2; the lockfile installs successfully and literal child-process arguments survive unchanged (upstream #954).
