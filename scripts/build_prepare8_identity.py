@@ -8,7 +8,7 @@ TOOL_FILES = ('scripts/ava-upgrade-backup.sh', 'scripts/ava-restore-7x.sh', *tup
 
 def build(root, release, commit):
     release = release if release.startswith('v') else 'v' + release
-    if not re.fullmatch('v[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9.-]+)?', release):
+    if not re.fullmatch('v[0-9]+\\.[0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:-[A-Za-z0-9.-]+)?', release):
         raise ValueError('A qualified release version is required.')
     if not re.fullmatch('[a-f0-9]{40}', commit):
         raise ValueError('An exact build source commit is required.')

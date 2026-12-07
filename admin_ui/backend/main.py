@@ -38,11 +38,14 @@ def _ensure_outbound_prompt_assets() -> None:
             dst = media_dir / dst_name
             if not src.exists():
                 continue
-            if dst.exists() and dst.stat().st_size == src.stat().st_size:
-                continue
             try:
+                # Seed only absent prompts. An operator-owned recording must
+                # survive image changes and signing-key rotations, at any size.
                 data = src.read_bytes()
-                dst.write_bytes(data)
+                with dst.open("xb") as output:
+                    output.write(data)
+            except FileExistsError:
+                continue
             except Exception:
                 continue
     except Exception:
@@ -153,7 +156,7 @@ Most endpoints require JWT authentication. Obtain a token via `POST /api/auth/lo
 |---------|-----------|
 | **AI Engine Health Server** (port 15000) | `/health`, `/metrics`, `/live`, `/ready`, `/reload` |
 """,
-    version="7.7.7",
+    version="7.7.6.1",
     docs_url="/docs" if _enable_api_docs else None,
     redoc_url="/redoc" if _enable_api_docs else None,
     openapi_url="/openapi.json" if _enable_api_docs else None,

@@ -168,7 +168,7 @@ def main(*, release: bool = False, verify_published: bool = False) -> int:
     release = release or verify_published
     changelog = read("CHANGELOG.md")
     headings = re.findall(
-        r"^## \[(\d+\.\d+\.\d+)\] - (Unreleased|\d{4}-\d{2}-\d{2})[ \t]*$",
+        r"^## \[(\d+\.\d+\.\d+(?:\.\d+)?)\] - (Unreleased|\d{4}-\d{2}-\d{2})[ \t]*$",
         changelog, flags=re.MULTILINE,
     )
     if not headings:
@@ -200,7 +200,7 @@ def main(*, release: bool = False, verify_published: bool = False) -> int:
         except ValueError as error:
             print(f"release-docs: {error}", file=sys.stderr)
             return 1
-    latest_major, latest_minor, _ = (int(part) for part in latest.split("."))
+    latest_major, latest_minor = (int(part) for part in latest.split(".")[:2])
     latest_train = f"{latest_major}.{latest_minor}"
 
     checks: list[tuple[str, str, str]] = [
@@ -215,7 +215,7 @@ def main(*, release: bool = False, verify_published: bool = False) -> int:
         # First-hop instructions bootstrap the pinned target CLI; an older
         # installed CLI must not be presented as an equivalent direct route.
         ("docs/INSTALLATION.md", f"AAVA_RECOVERY_REF=v{latest}", "pinned recovery command"),
-        ("docs/PREPARE_FOR_8.md", f"Update to **{latest}**.", "preparation first-hop release"),
+        ("docs/PREPARE_FOR_8.md", "Update to **" + ".".join(latest.split(".")[:3]) + "**.", "preparation first-hop release"),
         ("scripts/README.md", f"--ref v{latest}", "recovery-script example"),
         ("docs/CLI_TOOLS_GUIDE.md", f"agent update --ref v{latest}", "CLI release example"),
         (

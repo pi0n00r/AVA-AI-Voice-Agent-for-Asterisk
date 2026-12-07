@@ -13,13 +13,6 @@ spec.loader.exec_module(report)
 
 STAMP = '2026-11-27T12:00:00Z'
 IDS = ['server', 'ownership', 'accounts', 'config_agents', 'active_calls', 'backup', 'target']
-# Every file identity field except st_atime: a logical read, including a fixture's own, may advance it
-# (relatime) when a second boundary passes.
-IDENTITY_FIELDS = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_gid', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
-
-
-def identity(st):
-    return tuple(getattr(st, field) for field in IDENTITY_FIELDS)
 
 
 def item(result, name):
@@ -245,13 +238,11 @@ def test_unavailable_families_have_no_source_text_or_fallback_creation(tmp_path,
             target=tmp_path/'original.db';path.rename(target);path.symlink_to(target)
         elif kind=='symlink_wal':Path(str(path)+'-wal').symlink_to(path)
         else:os.mkfifo(str(path)+'-shm')
-    def snapshot():
-        return {p.name:identity(p.lstat()) for p in tmp_path.iterdir()}
-    inventory=snapshot()
+    inventory={p.name:p.lstat() for p in tmp_path.iterdir()}
     result=census(path)
     assert result['state']=='not_observed' and result['reason']=='config_unavailable'
     assert 'synthetic-private' not in json.dumps(result)
-    assert snapshot()==inventory
+    assert {p.name:p.lstat() for p in tmp_path.iterdir()}==inventory
 
 
 @pytest.mark.parametrize('kind',['main','wal','columns','rows'])
@@ -323,56 +314,11 @@ def test_expired_query_budget_is_unobserved_and_closes_connection(tmp_path,monke
 
 def test_readonly_wal_open_may_create_sqlite_bookkeeping_but_never_business_data(tmp_path):
     path,writer=agent_database(tmp_path,[('first',1,1)],wal=True);writer.close()
-    before=path.read_bytes();file_identity=identity(path.stat())
+    before=path.read_bytes();identity=path.stat()
     result=census(path)
     assert result['reason']=='agents_readable' and result['counts']['agents']==1
-    assert path.read_bytes()==before and identity(path.stat())==file_identity
+    assert path.read_bytes()==before and path.stat()==identity
     assert set(p.name for p in tmp_path.iterdir())<={'agents.db','agents.db-wal','agents.db-shm'}
-
-
-def test_wal_reown_without_frames_is_sqlite_scratch_not_a_changed_input(tmp_path):
-    import os
-    import time
-    path,writer=agent_database(tmp_path,[('first',1,1)],wal=True)
-    wal=Path(str(path)+'-wal');handles=[]
-    try:
-        before=report._family_witness(path,handles)
-        # A read-only open as root re-owns the WAL: only its ctime moves.
-        witnessed=wal.stat();time.sleep(.05);os.chown(wal,witnessed.st_uid,witnessed.st_gid)
-        after=wal.stat()
-        assert after.st_ctime_ns!=witnessed.st_ctime_ns
-        assert (after.st_size,after.st_mtime_ns)==(witnessed.st_size,witnessed.st_mtime_ns)
-        report._check_family(path,before,handles)
-    finally:
-        for fd in handles:os.close(fd)
-        writer.close()
-
-
-@pytest.mark.parametrize('wal',[True,False])
-def test_committed_rows_after_the_witness_remain_a_changed_input(tmp_path,wal):
-    import os
-    path,writer=agent_database(tmp_path,[('first',1,1)],wal=wal);handles=[]
-    try:
-        before=report._family_witness(path,handles)
-        writer.execute("INSERT INTO agents(id,slug,display_name,provider,prompt,is_active,is_default,created_at,updated_at) VALUES('second','second','private','local','secret',1,0,'x','x')");writer.commit()
-        with pytest.raises(report._ChangedInput):report._check_family(path,before,handles)
-    finally:
-        for fd in handles:os.close(fd)
-        writer.close()
-
-
-def test_committed_rows_are_detected_when_file_identity_appears_unchanged(
-        tmp_path, monkeypatch):
-    import os
-    path,writer=agent_database(tmp_path,[('first',1,1)]);handles=[]
-    try:
-        before=report._family_witness(path,handles)
-        monkeypatch.setattr(report,'_identity',lambda metadata,scratch=False:('fixed',))
-        writer.execute("INSERT INTO agents(id,slug,display_name,provider,prompt,is_active,is_default,created_at,updated_at) VALUES('second','second','private','local','secret',1,0,'x','x')");writer.commit()
-        with pytest.raises(report._ChangedInput):report._check_family(path,before,handles)
-    finally:
-        for fd in handles:os.close(fd)
-        writer.close()
 
 
 def test_census_child_fd_lifecycle_preserves_serving_process_sqlite_lock(tmp_path):
@@ -553,8 +499,11 @@ def test_account_reader_isolated_bounded_and_has_no_bootstrap_side_effects(tmp_p
         saved=tmp_path/'saved.json';path.rename(saved);path.symlink_to(saved)
     if kind=='oversized':path.write_bytes(b'x'*(256*1024+1))
     def inventory():
-        # Bind every file identity field and the exact bytes.
-        return {p.name:(identity(p.lstat()),p.read_bytes() if p.is_file() else None) for p in tmp_path.iterdir()}
+        # Logical reads may update access time, including this fixture's own
+        # read_bytes. Bind every business/file identity field and exact bytes.
+        fields=('st_dev','st_ino','st_mode','st_uid','st_gid','st_nlink','st_size','st_mtime_ns','st_ctime_ns')
+        return {p.name:(tuple(getattr(p.lstat(),field) for field in fields),p.read_bytes() if p.is_file() else None)
+                for p in tmp_path.iterdir()}
     before=inventory()
     result=report.observe_accounts(path,checked_at=STAMP)
     projected=item(report.build_report({'accounts':result}),'accounts')

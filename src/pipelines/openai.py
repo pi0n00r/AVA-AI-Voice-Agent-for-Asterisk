@@ -36,14 +36,8 @@ from ..logging_config import get_logger
 from .base import LLMComponent, STTComponent, TTSComponent, LLMResponse
 from .openai_realtime_tts import RealtimeTTSPool
 from ..tools.registry import tool_registry
-from ..core.no_input_watchdog import _coerce_bool
 
 logger = get_logger(__name__)
-
-# Longest wait for an opt-in prompt prefill (prefill_prompt) before the first real request goes ahead anyway.
-PREFILL_WAIT_SEC = 12.0
-# Hosted APIs that manage their own prompt caching; prefill there only adds a billed request.
-HOSTED_LLM_HOSTS = ("api.openai.com", "api.groq.com", "openrouter.ai", "api.together.xyz")
 
 
 # Shared helpers -----------------------------------------------------------------
@@ -585,9 +579,6 @@ class OpenAILLMAdapter(LLMComponent):
         self._pending_tool_calls_by_call: dict = {}
         # call_id -> finish_reason of the last streamed response (None if the stream never said)
         self._finish_reason_by_call: dict = {}
-        # call_id -> background request that loads the system prompt into a self-hosted server's cache
-        self._prefill_by_call: dict = {}
-        self._prefill_warned: set = set()
 
     async def start(self) -> None:
         logger.debug(
@@ -601,74 +592,6 @@ class OpenAILLMAdapter(LLMComponent):
             await self._session.close()
         self._session = None
         self._session_force_close = None
-
-    async def open_call(self, call_id: str, options: Dict[str, Any]) -> None:
-        # Opt-in (prefill_prompt): a self-hosted server with a cold prompt cache reads the whole system prompt
-        # and tool schemas on the first turn, which can take seconds on CPU-offloaded models. Send a 1-token
-        # request with the same prompt and tools now, while the greeting plays, so the first reply is quick.
-        merged = self._compose_options(options)
-        raw = merged.get("prefill_prompt")
-        enabled = False if raw is None else _coerce_bool(raw, None)
-        if enabled is None:
-            if "invalid" not in self._prefill_warned:
-                self._prefill_warned.add("invalid")
-                logger.warning("Ignoring invalid prefill_prompt value; expected true or false", value=str(raw)[:40])
-            return
-        if not enabled or merged.get("use_realtime") or not merged.get("system_prompt"):
-            return
-        host = (urlparse(str(merged.get("chat_base_url") or "")).hostname or "").lower()
-        if "hosted" not in self._prefill_warned and any(host == h or host.endswith("." + h) for h in HOSTED_LLM_HOSTS):
-            self._prefill_warned.add("hosted")
-            logger.warning(
-                "prefill_prompt is meant for self-hosted servers; against a hosted API it adds a billed request per call",
-                host=host,
-            )
-        self._prefill_by_call[call_id] = asyncio.ensure_future(self._prefill_prompt(call_id, merged))
-
-    async def close_call(self, call_id: str) -> None:
-        task = self._prefill_by_call.pop(call_id, None)
-        if task is not None and not task.done():
-            task.cancel()
-
-    async def _prefill_prompt(self, call_id: str, merged: Dict[str, Any]) -> None:
-        started = time.monotonic()
-        try:
-            await self._ensure_session()
-            assert self._session
-            # Same system prompt and tools as a real turn, so the server's cached prefix matches it.
-            payload = self._build_chat_payload(".", {}, merged)
-            payload.pop("max_completion_tokens", None)
-            payload["max_tokens"] = 1
-            tool_schemas = self._in_call_tool_schemas(merged, tool_registry)
-            if tool_schemas:
-                payload["tools"] = tool_schemas
-                payload["tool_choice"] = "auto"
-            url = merged["chat_base_url"].rstrip("/") + "/chat/completions"
-            async with self._session.post(
-                url, json=payload, headers=_make_http_headers(merged), timeout=aiohttp.ClientTimeout(total=30)
-            ) as response:
-                await response.read()
-                status = response.status
-            logger.info(
-                "LLM prompt prefilled",
-                call_id=call_id,
-                status=status,
-                elapsed_ms=round((time.monotonic() - started) * 1000),
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("LLM prompt prefill failed", call_id=call_id, error_type=type(exc).__name__)
-
-    async def _await_prefill(self, call_id: str) -> None:
-        task = self._prefill_by_call.pop(call_id, None)
-        if task is None or task.done():
-            return
-        # Waiting (bounded) keeps the first request on the server slot that now holds the prompt.
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=PREFILL_WAIT_SEC)
-        except Exception:
-            logger.debug("LLM prompt prefill wait ended early", call_id=call_id)
 
     async def validate_connectivity(self, options: Dict[str, Any]) -> Dict[str, Any]:
         """Override to merge provider defaults with options for validation."""
@@ -709,7 +632,6 @@ class OpenAILLMAdapter(LLMComponent):
 
         await self._ensure_session(bool(merged.get("http_force_close", False)))
         assert self._session
-        await self._await_prefill(call_id)
         payload = self._build_chat_payload(transcript, context, merged)
         if merged.get("session_user_from_call_id") is True:
             payload["user"] = _session_user_for_call(call_id)
@@ -941,7 +863,6 @@ class OpenAILLMAdapter(LLMComponent):
 
         await self._ensure_session(bool(merged.get("http_force_close", False)))
         assert self._session
-        await self._await_prefill(call_id)
         payload = self._build_chat_payload(transcript, context, merged)
         if merged.get("session_user_from_call_id") is True:
             payload["user"] = _session_user_for_call(call_id)
@@ -1088,7 +1009,7 @@ class OpenAILLMAdapter(LLMComponent):
         options: Dict[str, Any],
         tool_name: str,
     ) -> Optional[List[Dict[str, Any]]]:
-        """One non-streaming request with the turn's own tools and messages that requires the model to call ``tool_name``.
+        """One non-streaming request that offers only ``tool_name`` and requires the model to call it.
 
         Used by the engine's opt-in transfer recovery. It has its own policy: no retry, no fallback without
         tools, no prose. Returns the raw tool calls (``name`` and ``arguments`` as sent), or None when the
@@ -1097,18 +1018,15 @@ class OpenAILLMAdapter(LLMComponent):
         merged = self._compose_options(options)
         if not merged["api_key"] or merged.get("use_realtime"):
             return None
-        # Keep the turn's tools and messages unchanged: a different prompt prefix makes a self-hosted server
-        # (llama.cpp, vLLM) re-read the whole conversation instead of reusing its prompt cache. tool_choice forces
-        # the target, and the engine still accepts only a call to it.
+        merged = dict(merged, tools=[tool_name])
         schemas = self._in_call_tool_schemas(merged, tool_registry)
-        if tool_name not in [s.get("function", {}).get("name") for s in schemas]:
+        if len(schemas) != 1:
             return None
         await self._ensure_session()
         assert self._session
-        await self._await_prefill(call_id)
         payload = self._build_chat_payload(transcript, context, merged)
         payload["tools"] = schemas
-        payload["tool_choice"] = {"type": "function", "function": {"name": tool_name}}
+        payload["tool_choice"] = {"type": "function", "function": {"name": schemas[0]["function"]["name"]}}
         url = merged["chat_base_url"].rstrip("/") + "/chat/completions"
         try:
             async with self._session.post(
@@ -1218,7 +1136,6 @@ class OpenAILLMAdapter(LLMComponent):
             "reasoning_effort": runtime_options.get("reasoning_effort", self._pipeline_defaults.get("reasoning_effort", getattr(self._provider_defaults, "reasoning_effort", None))),
             "timeout_sec": float(runtime_options.get("timeout_sec", self._pipeline_defaults.get("timeout_sec", self._default_timeout))),
             "use_realtime": runtime_options.get("use_realtime", self._pipeline_defaults.get("use_realtime", False)),
-            "prefill_prompt": runtime_options.get("prefill_prompt", self._pipeline_defaults.get("prefill_prompt", False)),
             "tools": runtime_options.get("tools", self._pipeline_defaults.get("tools", [])),
             "extra_body": runtime_options.get(
                 "extra_body", self._pipeline_defaults.get("extra_body")
