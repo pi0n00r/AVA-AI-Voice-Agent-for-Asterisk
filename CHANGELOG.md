@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.7] - 2026-12-07
+
+Maintained-fork release of eight selected upstream fixes on reduced v7.7.6.1.
+The withdrawn outbound stack remains absent. No new 8.x preparation or features
+are included; this is separate from upstream's complete v7.7.7 release.
+
 ### Selected upstream fixes
 
 - Clarify storage refusals: fetch the probe from the verified maintained target when absent, and remediate the actual filesystem without relocating a live containerd store. Preserve the existing forward-only errata exception (selected from upstream #950).
