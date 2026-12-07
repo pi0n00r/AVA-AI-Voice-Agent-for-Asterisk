@@ -44,8 +44,8 @@ Usage:
 For a stuck upgrade, use a verified corrected 7.7.6 or 8.x release or RC tag
 from the upgrade guide. Choose 7.7.6 for the first hop or 8.x for the major hop.
 Do not use the v7.7.5 script or substitute main. If no corrected tag is
-available, stop and get upgrade help. Run this only after v7.7.6 is published:
-  AAVA_RECOVERY_REF=v7.7.6
+available, stop and get upgrade help. Run this only after v7.7.6.1 is published:
+  AAVA_RECOVERY_REF=v7.7.6.1
   AAVA_RECOVERY_STATUS=0
   AAVA_RECOVERY_SCRIPT="$(mktemp)" &&
     curl -fsSL "https://raw.githubusercontent.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk/${AAVA_RECOVERY_REF}/scripts/update-recover.sh" -o "${AAVA_RECOVERY_SCRIPT}" &&
