@@ -22,7 +22,7 @@ def versions(tmp_path):
     path = tmp_path / 'admin_ui/backend/main.py'
     path.parent.mkdir(parents=True)
     commits = {}
-    for version in ['7.7.5', '7.7.6', '8.0.0']:
+    for version in ['7.7.5', '7.7.6', '7.7.6.1', '7.7.7', '8.0.0']:
         path.write_text(f'app = FastAPI(version="{version}")\n')
         git(tmp_path, 'add', '.')
         git(tmp_path, 'commit', '-qm', version)
@@ -191,3 +191,14 @@ def test_measured_engine_reduction_retains_unmeasured_local_profile_allowance():
     budget=p.requirements(['ai_engine','admin_ui','local_ai_server'])
     assert budget['disk']==25*p.G
     assert {x['name']:x['bytes']//p.G for x in budget['components']}==dict(build_headroom=2,ai_engine=3,admin_ui=4,local_ai_server=16)
+
+
+@pytest.mark.parametrize("source,target,expected", [
+    ("7.7.6", "7.7.6.1", True), ("7.7.6.1", "7.7.6", False),
+    ("7.7.6", "7.7.6", False), ("7.7.7", "7.7.6", False),
+    ("7.7.5", "7.7.7", False), ("8.0.0", "7.7.6.1", False),
+])
+def test_maintenance_hop_is_strictly_forward_and_stays_on_776(versions, source, target, expected):
+    root, commits = versions
+    git(root, "checkout", "-q", commits[source])
+    assert p.stepping_stone_hop(str(root), commits[source], commits[target]) is expected

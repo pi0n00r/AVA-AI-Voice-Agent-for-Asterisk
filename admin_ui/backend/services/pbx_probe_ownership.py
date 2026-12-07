@@ -1,3 +1,5 @@
+# P10 exceptions: async/durable lifecycle routines retain cohesive ownership;
+# explicit runtime validation replaces removable assertions at effect boundaries.
 """Recoverable ownership of no-dial ARI probes, shared by Admin workers."""
 
 from contextlib import contextmanager
@@ -37,12 +39,12 @@ def _sync_directory(root: Path) -> None:
 
 def durable_makedirs(root: Path, *, mode: int = 0o700) -> None:
     """Publish each new directory entry durably before dependent remote effects."""
-    missing = []
-    parent = root
-    while not parent.exists():
-        missing.append(parent)
-        parent = parent.parent
-    for directory in reversed(missing):
+    # A previous mkdir may have succeeded before its parent fsync failed.
+    # Repeat existing ancestor barriers too, including after worker restart.
+    root = root.absolute()
+    for directory in reversed((root, *root.parents)):
+        if directory == directory.parent:
+            continue
         directory.mkdir(mode=mode, exist_ok=True)
         _sync_directory(directory.parent)
 
@@ -115,22 +117,22 @@ class Ownership:
         self.save()
 
     def finish(self, remaining: set[str], uncertain: set[str]) -> None:
-        try:
-            self.flush_settlements()
-            self.data["resources"] = sorted(remaining)
-            self.data["uncertain"] = sorted(uncertain & remaining)
-            for key in ("delete_ack", "refused", "terminal"):
-                self.data[key] = sorted(set(self.data.get(key, [])) & remaining)
-            self.data["phase"] = "cleanup"
-            with _directory_lock(self.path.parent) as root:
-                if remaining:
-                    self.save()
-                else:
-                    self.path.unlink(missing_ok=True)
-                    self.path.with_suffix(".lock").unlink(missing_ok=True)
-                    _sync_directory(root)
-        finally:
-            self.close()
+        self.flush_settlements()
+        settled = set().union(*(self.data.get(key, []) for key in ("delete_ack", "refused", "terminal")))
+        self.data["resources"] = sorted(remaining)
+        self.data["uncertain"] = sorted((uncertain - settled) & remaining)
+        for key in ("delete_ack", "refused", "terminal"):
+            self.data[key] = sorted(set(self.data.get(key, [])) & remaining)
+        self.data["phase"] = "cleanup"
+        with _directory_lock(self.path.parent) as root:
+            if remaining:
+                self.save()
+            else:
+                self.path.unlink(missing_ok=True)
+                self.path.with_suffix(".lock").unlink(missing_ok=True)
+                _sync_directory(root)
+        # A failed write must retain the flock and positive in-memory evidence.
+        self.close()
 
     def close(self) -> None:
         if self.fd is not None:

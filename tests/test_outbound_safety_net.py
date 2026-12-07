@@ -1251,7 +1251,7 @@ async def test_changed_enabled_media_rejects_inflight_attempt_without_new_playba
     if stage == "answer":
         await engine._handle_outbound_answered("channel-1", {}, ["outbound", "attempt-1"])
     else:
-        args = ["amd_result", "attempt-1", "MACHINE" if stage == "machine" else "HUMAN", "fixture", "accepted"]
+        args = ["outbound_amd", "attempt-1", "MACHINE" if stage == "machine" else "HUMAN", "fixture", "1", "accepted"]
         await engine._handle_outbound_amd_result("channel-1", {}, args)
     engine.ari_client.play_media.assert_not_awaited()
     engine.ari_client.play_media_on_channel_with_id.assert_not_awaited()
@@ -1284,3 +1284,219 @@ async def test_pre_session_hangup_failure_retains_owner_after_bridge_removed():
     await engine._cleanup_caller_setup_bridge("channel-1")
     engine.ari_client.destroy_bridge.assert_awaited_once()
     assert not engine._caller_setup_bridge_owners
+
+
+@pytest.mark.asyncio
+async def test_unchanged_human_consent_media_accepts_shipped_dialplan_arguments():
+    campaign = _make_campaign(consent_enabled=1, consent_media_uri="sound:qualified-consent")
+    engine = _make_engine(campaign=campaign)
+    await engine._handle_outbound_amd_result(
+        "channel-1", {}, ["outbound_amd", "attempt-1", "HUMAN", "fixture", "1", "accepted"])
+    engine._handle_caller_stasis_start_hybrid.assert_awaited_once()
+    engine.ari_client.hangup_channel.assert_not_awaited()
+
+
+def _setup_race_engine():
+    engine = _make_engine()
+    engine._outbound_attempt_meta_by_channel_id["channel-1"]["human_routing_verified"] = True
+    engine._seen_outbound_channels.add("channel-1")
+    engine._invalidate_local_ingress = Mock()
+    engine.ari_client.create_bridge = AsyncMock(return_value="bridge-1")
+    engine.ari_client.destroy_bridge = AsyncMock(return_value=True)
+    engine._get_provider_kind = Mock(return_value="deepgram")
+    engine._resolve_session_tool_runtime = Mock()
+    engine._should_use_local_vad = Mock(return_value=False)
+    engine._save_session = AsyncMock()
+    return engine
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["duplicate", "old-end", "current-end"])
+async def test_setup_entry_survives_duplicate_and_old_end_but_retires_on_current_end(event):
+    engine = _setup_race_engine()
+    entered, release = asyncio.Event(), asyncio.Event()
+    stamp = "2026-12-07T00:00:02Z"
+    async def add(*args):
+        entered.set()
+        await release.wait()
+        return event == "current-end"  # late success after terminal cleanup
+    engine.ari_client.add_channel_to_bridge = AsyncMock(side_effect=add)
+    first = asyncio.create_task(Engine._handle_caller_stasis_start_hybrid(
+        engine, "channel-1", {"_stasis_entry_id": stamp}))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if event == "duplicate":
+            await Engine._handle_caller_stasis_start_hybrid(
+                engine, "channel-1", {"_stasis_entry_id": stamp})
+        else:
+            await engine._cleanup_call("channel-1", stasis_end_timestamp=(
+                "2026-12-07T00:00:01Z" if event == "old-end" else stamp))
+        if event != "current-end":
+            engine.ari_client.destroy_bridge.assert_not_awaited()
+            engine.ari_client.hangup_channel.assert_not_awaited()
+            assert not engine._caller_setup_entries["channel-1"]["retired"]
+        release.set()
+        await asyncio.wait_for(first, 1)
+        engine.ari_client.create_bridge.assert_awaited_once()
+        engine.ari_client.destroy_bridge.assert_awaited_once_with("bridge-1")
+        engine._save_session.assert_not_awaited()
+        assert not engine.bridges and not engine._caller_setup_bridge_owners
+        assert await engine.session_store.get_by_call_id("channel-1") is None
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_terminal_during_session_insert_retires_exact_late_session():
+    engine = _setup_race_engine()
+    engine.ari_client.add_channel_to_bridge = AsyncMock(return_value=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    inserted = []
+    async def save(session, **kwargs):
+        assert kwargs.get("new")
+        entered.set()
+        await release.wait()
+        await engine.session_store.upsert_call(session)
+        inserted.append(session)
+    engine._save_session = AsyncMock(side_effect=save)
+    first = asyncio.create_task(Engine._handle_caller_stasis_start_hybrid(
+        engine, "channel-1", {"_stasis_entry_id": "2026-12-07T00:00:02Z"}))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await engine._cleanup_call("channel-1", stasis_end_timestamp="2026-12-07T00:00:03Z")
+        async def exact_cleanup(channel, *, expected_session):
+            assert await engine.session_store.get_by_call_id(channel) is expected_session
+            await engine.session_store.remove_call(channel)
+        engine._cleanup_call = AsyncMock(side_effect=exact_cleanup)
+        release.set()
+        await asyncio.wait_for(first, 1)
+        engine._cleanup_call.assert_awaited_once_with("channel-1", expected_session=inserted[0])
+        assert await engine.session_store.get_by_call_id("channel-1") is None
+        engine._save_session.assert_awaited_once()
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_successor_arriving_during_bridge_delete_is_not_hung_up():
+    engine = _make_engine()
+    old = engine._outbound_attempt_meta_by_channel_id["channel-1"]
+    engine._caller_setup_bridge_owners = {"channel-1": ("bridge-old", old)}
+    engine.bridges["channel-1"] = "bridge-old"
+    async def destroy(bridge):
+        engine._outbound_attempt_meta_by_channel_id["channel-1"] = {"attempt_id": "new"}
+        return True
+    engine.ari_client.destroy_bridge = AsyncMock(side_effect=destroy)
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    engine.ari_client.hangup_channel.assert_not_awaited()
+    assert not engine.bridges and not engine._caller_setup_bridge_owners
+
+
+@pytest.mark.asyncio
+async def test_sibling_cleanup_does_not_resurrect_owner_after_failed_late_hangup():
+    engine = _make_engine()
+    old = engine._outbound_attempt_meta_by_channel_id["channel-1"]
+    engine._caller_setup_bridge_owners = {"channel-1": ("bridge-old", old)}
+    engine.bridges["channel-1"] = "bridge-old"
+    engine.ari_client.destroy_bridge = AsyncMock(return_value=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+    async def hangup(channel):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+            return False
+        return True
+    engine.ari_client.hangup_channel.side_effect = hangup
+    first = asyncio.create_task(engine._cleanup_caller_setup_bridge("channel-1"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await engine._cleanup_caller_setup_bridge("channel-1")
+        assert not engine._caller_setup_bridge_owners
+        release.set()
+        await asyncio.wait_for(first, 1)
+        assert not engine._caller_setup_bridge_owners
+        assert not getattr(engine, "_caller_setup_cleanup_tasks", {})
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", ["bridge", "hangup"])
+async def test_setup_cleanup_retries_without_another_channel_event(failed):
+    engine = _make_engine()
+    old = engine._outbound_attempt_meta_by_channel_id["channel-1"]
+    engine._caller_setup_bridge_owners = {"channel-1": ("bridge-old", old)}
+    engine.bridges["channel-1"] = "bridge-old"
+    engine.ari_client.destroy_bridge = AsyncMock(side_effect=[False, True] if failed == "bridge" else [True])
+    engine.ari_client.hangup_channel.side_effect = [False, True] if failed == "hangup" else [True]
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    tasks = list(engine._caller_setup_cleanup_tasks.values())
+    assert len(tasks) == 1
+    await asyncio.wait_for(asyncio.gather(*tasks), 1)
+    assert not engine._caller_setup_bridge_owners and not engine.bridges
+    assert engine.ari_client.destroy_bridge.await_count == (2 if failed == "bridge" else 1)
+    assert engine.ari_client.hangup_channel.await_count == (2 if failed == "hangup" else 1)
+
+
+@pytest.mark.asyncio
+async def test_no_dial_settlement_retries_exact_token_after_sqlite_error():
+    engine = _make_engine()
+    engine.outbound_store.release_leased_lead = AsyncMock(side_effect=[sqlite3.OperationalError("locked"), True])
+    await asyncio.wait_for(engine._outbound_release_prepared_attempt(
+        {"id": "lead-1", "lease_token": "original-token"}, "attempt-1", "cancelled"), 1)
+    assert engine.outbound_store.release_leased_lead.await_count == 2
+    assert all(call.kwargs["expected_lease_token"] == "original-token"
+               and call.kwargs["attempt_id"] == "attempt-1"
+               for call in engine.outbound_store.release_leased_lead.await_args_list)
+    assert "attempt-1" not in engine._outbound_attempt_meta_by_attempt_id
+
+
+@pytest.mark.asyncio
+async def test_repeated_cleanup_failure_keeps_background_retry_on_transitioned_owner():
+    engine = _make_engine()
+    old = engine._outbound_attempt_meta_by_channel_id["channel-1"]
+    engine._caller_setup_bridge_owners = {"channel-1": ("bridge-old", old)}
+    engine.bridges["channel-1"] = "bridge-old"
+    engine.ari_client.destroy_bridge = AsyncMock(side_effect=[False, True])
+    engine.ari_client.hangup_channel.side_effect = [False, False, False, True]
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    await engine._cleanup_caller_setup_bridge("channel-1")
+    await asyncio.wait_for(asyncio.gather(*engine._caller_setup_cleanup_tasks.values()), 1)
+    assert not engine._caller_setup_bridge_owners
+    assert engine.ari_client.destroy_bridge.await_count == 2
+    assert engine.ari_client.hangup_channel.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_concurrent_returning_entries_admit_only_newest_after_prior_setup():
+    engine = _make_engine()
+    entered, release = asyncio.Event(), asyncio.Event()
+    admitted = []
+    async def owned(channel, event):
+        admitted.append(event["_stasis_entry_id"])
+        if len(admitted) == 1:
+            entered.set()
+            await release.wait()
+    engine._handle_caller_stasis_start_hybrid_owned = AsyncMock(side_effect=owned)
+    tasks = [asyncio.create_task(Engine._handle_caller_stasis_start_hybrid(
+        engine, "channel-1", {"_stasis_entry_id": "2026-12-07T00:00:01Z"}))]
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        for stamp in ["2026-12-07T00:00:02Z", "2026-12-07T00:00:03Z"]:
+            tasks.append(asyncio.create_task(Engine._handle_caller_stasis_start_hybrid(
+                engine, "channel-1", {"_stasis_entry_id": stamp})))
+            await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        assert admitted == ["2026-12-07T00:00:01Z", "2026-12-07T00:00:03Z"]
+        assert not engine._caller_setup_entries
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)

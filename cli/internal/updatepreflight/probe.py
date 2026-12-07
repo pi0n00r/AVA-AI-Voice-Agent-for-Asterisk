@@ -93,10 +93,14 @@ def stepping_stone_hop(project, source_commit=None, target_commit=None):
             found = [getattr(kw.value, "s", getattr(kw.value, "value", None)) for node in ast.walk(tree)
                      if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "FastAPI"
                      for kw in node.keywords if kw.arg == "version" and isinstance(kw.value, getattr(ast, "Str", getattr(ast, "Constant", ())))]
-            if len(found) != 1 or not isinstance(found[0], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", found[0]):
+            if len(found) != 1 or not isinstance(found[0], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?", found[0]):
                 return False
             versions.append(found[0])
-        return versions[0].split(".")[0] == "7" and versions[1] == "7.7.6"
+        source_version, target_version = [tuple(map(int, value.split("."))) for value in versions]
+        source_version += (0,) * (4 - len(source_version))
+        target_version += (0,) * (4 - len(target_version))
+        return (source_version[0] == 7 and target_version[:3] == (7, 7, 6)
+                and source_version < target_version)
     except (OSError, ValueError, SyntaxError, RecursionError, subprocess.SubprocessError):
         return False
 
@@ -1346,7 +1350,7 @@ def _run(project, services, preliminary=False):
         measured["warnings"] = [
             "External containerd capacity is not verified. Capacity is unknown, not sufficient. " +
             ("This preliminary check does not authorize an update; the resolved target must pass final preflight before backup or checkout."
-             if preliminary else "This verified 7.x to 7.7.6 hop may proceed. Before the 8.0 hop, from the AVA installation directory run `sudo python3 cli/internal/updatepreflight/probe.py --prepare-external-storage` as root; repeat after Docker/containerd restart or mount changes.")]
+             if preliminary else "This verified forward hop to 7.7.6 or its maintenance errata may proceed. Before the 8.0 hop, from the AVA installation directory run `sudo python3 cli/internal/updatepreflight/probe.py --prepare-external-storage` as root; repeat after Docker/containerd restart or mount changes.")]
     local_project = os.environ.get("PROJECT_ROOT", project) if web else project
     selection = installed_build_selection(project) if services == ["installed"] or "local_ai_server" in services else None
     if services == ["installed"]:

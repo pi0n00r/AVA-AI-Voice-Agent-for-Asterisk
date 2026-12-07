@@ -68,7 +68,8 @@ def test_finish_uses_original_directory_when_configuration_changes(tmp_path, mon
     monkeypatch.setattr(journal, "_sync_directory", lambda root: (observed.append(root), sync(root))[1])
     monkeypatch.setenv("PROJECT_ROOT", str(tmp_path / "new-root"))
     owner.finish(set(), set())
-    assert observed == [original]
+    assert observed[-1] == original
+    assert all(path == original or path in original.parents for path in observed)
     assert not (tmp_path / "new-root").exists()
 
 
@@ -93,7 +94,8 @@ def test_failed_finish_preserves_original_record_for_recovery(monkeypatch):
         patch.setattr(journal, "_write", unavailable)
         with pytest.raises(OSError):
             owner.finish({RESOURCE}, {RESOURCE})
-    assert owner.fd is None
+    assert owner.fd is not None
+    owner.close()  # Simulate process exit; the persisted preimage remains recoverable.
     recovered, = journal.recover(CONNECTION)
     assert recovered.path == path
     recovered.finish(set(), set())
@@ -193,3 +195,41 @@ def test_new_journal_directory_is_durable_before_create_returns(monkeypatch):
         assert observed.index(owner.path.parent.parent) < observed.index(owner.path.parent)
     finally:
         owner.finish(set(), set())
+
+
+def test_failed_parent_sync_is_retried_even_when_directory_now_exists(monkeypatch, tmp_path):
+    root = tmp_path / "fresh" / "nested"
+    sync = journal._sync_directory
+    failed = root.parent
+    def reject_once(directory):
+        if directory == failed:
+            raise OSError("fixture fsync failed after mkdir")
+        sync(directory)
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_sync_directory", reject_once)
+        with pytest.raises(OSError):
+            journal.durable_makedirs(root)
+    assert root.exists()
+    observed = []
+    monkeypatch.setattr(journal, "_sync_directory", lambda path: (observed.append(path), sync(path))[1])
+    journal.durable_makedirs(root)
+    assert failed in observed
+
+
+@pytest.mark.parametrize("evidence", ["delete_ack", "refused", "terminal"])
+def test_failed_finish_retains_positive_evidence_and_flock(monkeypatch, evidence):
+    owner = journal.create((RESOURCE,), None, CONNECTION)
+    owner.creating(RESOURCE)
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_write", lambda *a: (_ for _ in ()).throw(OSError("fixture disk full")))
+        with pytest.raises(OSError):
+            owner.settled(RESOURCE, evidence=evidence)
+        with pytest.raises(OSError):
+            owner.finish({RESOURCE}, {RESOURCE})
+        assert owner.fd is not None
+        assert owner._pending_settlements == {RESOURCE: evidence}
+    owner.finish({RESOURCE}, {RESOURCE})
+    recovered, = journal.recover(CONNECTION)
+    assert recovered.data["uncertain"] == []
+    assert recovered.data[evidence] == [RESOURCE]
+    recovered.finish(set(), set())

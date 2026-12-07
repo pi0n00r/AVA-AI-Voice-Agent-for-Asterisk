@@ -6,7 +6,7 @@ import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -214,10 +214,15 @@ async def test_cancelled_real_media_reader_drains_paused_pipe_and_releases_slot(
         assert children[0].returncode is not None
         assert remote_pbx_media._media_read_workers == 0
     finally:
+        if not read.done():
+            read.cancel()
+        await asyncio.gather(read, return_exceptions=True)
+        if remote_pbx_media._media_read_reapers:
+            await asyncio.wait_for(asyncio.gather(*tuple(remote_pbx_media._media_read_reapers)), 2)
         for child in children:
             if child.returncode is None:
                 child.kill()
-            await child.communicate()
+            await asyncio.wait_for(child.communicate(), 2)
 
 
 @pytest.mark.asyncio
@@ -2880,6 +2885,7 @@ def test_preview_query_and_direct_fetch_credentials_are_redacted():
     secret = "private-signature-fixture"
     targets = [
         "/api/pbx-media/hash/prompt.ulaw?signature=" + secret,
+        "/api/outbound/campaigns/test/consent/preview.wav?expected_media_uri=" + quote("sound:http://host/prompt?signature=" + secret, safe=""),
         "/api/outbound/recordings/preview.wav?media_uri=" + quote("sound:http://host/custom/hash/prompt.ulaw?signature=" + secret, safe=""),
     ]
     for target in targets:
@@ -3011,12 +3017,18 @@ async def test_reader_deadline_includes_late_subprocess_creation(monkeypatch):
         return child
     monkeypatch.setattr(remote_pbx_media.asyncio, "create_subprocess_exec", spawn)
     task = asyncio.create_task(remote_pbx_media.read_media_content_isolated("fixture.ulaw", "a" * 64, max_bytes=1024, timeout_seconds=.03))
-    await asyncio.wait_for(started.wait(), 1)
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(task, .5)
-    assert remote_pbx_media._media_read_workers == 1
-    release.set()
-    await asyncio.wait_for(asyncio.gather(*tuple(remote_pbx_media._media_read_reapers)), 1)
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        done, _ = await asyncio.wait({task}, timeout=.5)
+        assert task in done, "reader did not enforce its own deadline"
+        assert isinstance(task.exception(), asyncio.TimeoutError)
+        assert remote_pbx_media._media_read_workers == 1
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(*tuple(remote_pbx_media._media_read_reapers)), 1)
     assert child.returncode == -9
     assert remote_pbx_media._media_read_workers == 0
 
@@ -3108,7 +3120,7 @@ async def test_fetch_failure_classifies_missing_vs_transient(media_env, monkeypa
 @pytest.mark.parametrize("selection", ["empty", "builtin", "explicit"])
 async def test_create_qualifies_ui_default_but_preserves_explicit_media(media_env, monkeypatch, field, enabled, default, selection):
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
     monkeypatch.setenv("ASTERISK_HOST", "pbx.example.invalid")
     monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "http")
     monkeypatch.setenv("AAVA_PBX_MEDIA_BASE_URL", "http://ava.example.invalid:3003/api/pbx-media")
@@ -3124,3 +3136,103 @@ async def test_create_qualifies_ui_default_but_preserves_explicit_media(media_en
     written = store.create_campaign.await_args.args[0][field]
     assert written == explicit
     assert written.startswith("sound:http://")
+
+
+@pytest.mark.asyncio
+async def test_failed_cleanup_persistence_retains_owner_until_fsync_retry(monkeypatch):
+    resource = "playbacks/aava-media-probe-" + "e" * 32
+    outbound._own_probe((resource,), None, {})
+    owner = outbound._probe_owners[resource]
+    owner.creating(resource)
+    outbound._uncertain_probe_creates.add(resource)
+    path = owner.path
+    effects = []
+    async def ari(method, target, **kwargs):
+        effects.append((method, target))
+        return 204 if method == "DELETE" else None
+    monkeypatch.setattr(outbound, "_ari_request_json", ari)
+    with monkeypatch.context() as patch:
+        patch.setattr(outbound.pbx_probe_ownership, "_write", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):
+            await outbound._start_probe_cleanup((resource,), {}, asyncio.get_running_loop().time() + 1)
+        assert owner.fd is not None
+        assert outbound._probe_owners[resource] is owner
+        assert resource in outbound._claimed_probe_cleanup
+        assert owner._pending_settlements == {resource: "delete_ack"}
+    await asyncio.wait_for(owner.finish_task, 2)
+    assert owner.fd is None and not path.exists()
+    assert resource not in outbound._probe_owners
+    assert resource not in outbound._pending_probe_cleanup
+    assert effects == [("DELETE", resource), ("GET", resource)]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_retains_exact_playback_observer_through_cleanup(monkeypatch):
+    calls = []
+    posted, finish, response = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    socket_closed = []
+    class Events:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): socket_closed.append(True)
+        async def receive(self):
+            await posted.wait()
+            await finish.wait()
+            resource = next(r for m, r in calls if m == "POST" and "/play/" in r)
+            return SimpleNamespace(type=outbound.aiohttp.WSMsgType.TEXT,
+                data=json.dumps({"type": "PlaybackFinished", "playback": {"id": resource.rsplit("/", 1)[1], "state": "done"}}))
+    class Session:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def ws_connect(self, *args, **kwargs): return Events()
+    async def ari(method, resource, **kwargs):
+        calls.append((method, resource))
+        if method == "POST" and "/play/" in resource:
+            posted.set()
+            await response.wait()
+            raise outbound._ARIResponseError(502, "lost response")
+        if method == "DELETE": return 404
+        return None if method == "GET" else {}
+    monkeypatch.setattr(outbound.aiohttp, "ClientSession", Session)
+    monkeypatch.setattr(outbound, "_ari_request_json", ari)
+    monkeypatch.setattr(outbound, "_ari_credentials", lambda: ("fixture", "fixture"))
+    task = asyncio.create_task(outbound._probe_http_media_on_pbx("sound:http://fixture.invalid/test.ulaw"))
+    try:
+        await asyncio.wait_for(posted.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not socket_closed
+        finish.set()
+        response.set()
+        await asyncio.wait_for(asyncio.gather(*tuple(outbound._probe_cleanup_tasks), return_exceptions=True), 2)
+        assert socket_closed
+        assert not outbound._pending_probe_cleanup
+        assert not list(outbound.pbx_probe_ownership._root().glob("*.json"))
+    finally:
+        finish.set()
+        response.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(*tuple(outbound._probe_cleanup_tasks), return_exceptions=True), 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,field", [("consent", "consent_media_uri"), ("voicemail", "voicemail_drop_media_uri")])
+async def test_saved_preview_rejects_stale_selection_before_audio_read(monkeypatch, kind, field):
+    from types import SimpleNamespace
+    current = "sound:http://media.invalid/prompt?signature=current-fixture"
+    old = "sound:http://media.invalid/prompt?signature=old-fixture"
+    store = SimpleNamespace(get_campaign=AsyncMock(return_value={"id": "campaign", field: current}))
+    monkeypatch.setattr(outbound, "_get_outbound_store", lambda: store)
+    read = Mock(return_value=b"audio")
+    monkeypatch.setattr(outbound, "_read_media_ulaw", read)
+    monkeypatch.setattr(outbound, "_ulaw_to_wav_bytes", lambda value: b"wav")
+    preview = getattr(outbound, f"preview_{kind}_wav")
+    with pytest.raises(HTTPException) as error:
+        await preview("campaign", outbound._media_view("campaign", field, old))
+    assert error.value.status_code == 409
+    read.assert_not_called()
+    response = await preview("campaign", outbound._media_view("campaign", field, current))
+    assert response.body == b"wav"
+    read.assert_called_once_with(current)

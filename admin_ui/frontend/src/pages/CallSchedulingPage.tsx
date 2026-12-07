@@ -1000,7 +1000,7 @@ const CallSchedulingPage = () => {
                 ? `/api/outbound/campaigns/${encodeURIComponent(selectedCampaign!.id)}/${kind}/preview.wav`
                 : '/api/outbound/recordings/preview.wav';
             const res = await axios.get(endpoint, {
-                params: saved ? undefined : { media_uri: uri },
+                params: saved ? { expected_media_uri: uri } : { media_uri: uri },
                 responseType: 'blob'
             });
             const url = URL.createObjectURL(res.data);

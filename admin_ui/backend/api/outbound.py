@@ -1,3 +1,5 @@
+# P10 exceptions: async/durable lifecycle routines retain cohesive ownership;
+# explicit runtime validation replaces removable assertions at effect boundaries.
 """
 Outbound Campaign Dialer API endpoints (Milestone 22).
 
@@ -794,6 +796,9 @@ async def _retry_pending_probe_cleanup(
             await _reconcile_pending_probe_cleanup(connection=connection, deadline=deadline)
         finally:
             for owner in recovered:
+                retained = getattr(owner, "finish_task", None)
+                if retained is not None and not retained.done():
+                    continue
                 owner.close()
                 for resource in tuple(_probe_owners):
                     if _probe_owners[resource] is owner:
@@ -887,6 +892,34 @@ async def _reconcile_pending_probe_cleanup(
             )
     finally:
         _claimed_probe_cleanup.difference_update(resources)
+
+
+def _retain_probe_finish(owner, owned: set[str], confirmed: set[str]) -> None:
+    previous = getattr(owner, "finish_task", None)
+    if previous is not None and not previous.done():
+        return
+    _claimed_probe_cleanup.update(owned)
+
+    async def persist():
+        delay = 0.1
+        try:
+            while True:
+                await asyncio.sleep(delay)
+                try:
+                    owner.finish(owned - confirmed, _uncertain_probe_creates)
+                    break
+                except OSError:
+                    delay = min(delay * 2, 10.0)
+            for resource in owned:
+                if _probe_owners.get(resource) is owner:
+                    _probe_owners.pop(resource)
+                if resource in confirmed:
+                    _pending_probe_cleanup.discard(resource)
+                    _probe_journal_paths.pop(resource, None)
+        finally:
+            _claimed_probe_cleanup.difference_update(owned)
+
+    owner.finish_task = _retain_probe_task(asyncio.create_task(persist()), _probe_cleanup_tasks)
 
 
 async def _cleanup_probe_resources(
@@ -989,11 +1022,12 @@ async def _cleanup_probe_resources(
                 owner.finish(owned - confirmed, _uncertain_probe_creates)
             except OSError as exc:
                 _pending_probe_cleanup.update(owned)
+                _retain_probe_finish(owner, owned, owned & confirmed)
                 persistence_error = exc
-            finally:
+            else:
                 for resource in owned:
-                    _probe_owners.pop(resource, None)
-            if persistence_error is None:
+                    if _probe_owners.get(resource) is owner:
+                        _probe_owners.pop(resource)
                 for resource in owned & confirmed:
                     _probe_journal_paths.pop(resource, None)
         if persistence_error is not None:
@@ -1024,7 +1058,17 @@ async def _observe_probe_playback(events, playback_resource: str, *, deadline: f
     return False
 
 
-async def _probe_http_media_on_pbx(
+async def _probe_http_media_on_pbx(media_uri: str, *, timeout_seconds: float = 30.0,
+                                    deadline: float | None = None) -> None:
+    task = _retain_probe_task(asyncio.create_task(
+        _probe_http_media_on_pbx_owned(media_uri, timeout_seconds=timeout_seconds, deadline=deadline)
+    ), _probe_cleanup_tasks)
+    # A caller disconnect must not discard a short playback's terminal event.
+    # The owned operation retains its websocket through the existing deadline.
+    await asyncio.shield(task)
+
+
+async def _probe_http_media_on_pbx_owned(
     media_uri: str,
     *,
     timeout_seconds: float = 30.0,
@@ -1095,7 +1139,10 @@ async def _probe_http_media_on_pbx(
                             )
                         except _ARIResponseError as exc:
                             if exc.ari_status == 404 and exc.ari_message == "Bridge not found":
-                                _probe_owners[playback_resource].settled(playback_resource, evidence="refused")
+                                try:
+                                    _probe_owners[playback_resource].settled(playback_resource, evidence="refused")
+                                except OSError:
+                                    logger.warning("PBX refusal evidence awaits durable cleanup")
                                 _uncertain_probe_creates.discard(playback_resource)
                             else:
                                 try:
@@ -2800,7 +2847,7 @@ async def upload_consent_media(campaign_id: str, file: UploadFile = File(...)):
 
 
 @router.get("/campaigns/{campaign_id}/voicemail/preview.wav")
-async def preview_voicemail_wav(campaign_id: str):
+async def preview_voicemail_wav(campaign_id: str, expected_media_uri: Optional[str] = Query(None)):
     store = _get_outbound_store()
     try:
         campaign = await store.get_campaign(campaign_id)
@@ -2808,6 +2855,8 @@ async def preview_voicemail_wav(campaign_id: str):
         raise HTTPException(status_code=404, detail="Campaign not found")
 
     media_uri = (campaign.get("voicemail_drop_media_uri") or "").strip()
+    if isinstance(expected_media_uri, str) and expected_media_uri != _media_view(campaign_id, "voicemail_drop_media_uri", media_uri):
+        raise HTTPException(status_code=409, detail="The saved recording changed; refresh the campaign before previewing it.")
     ulaw_data = _read_media_ulaw(media_uri)
 
     wav_bytes = _ulaw_to_wav_bytes(ulaw_data)
@@ -2815,7 +2864,7 @@ async def preview_voicemail_wav(campaign_id: str):
 
 
 @router.get("/campaigns/{campaign_id}/consent/preview.wav")
-async def preview_consent_wav(campaign_id: str):
+async def preview_consent_wav(campaign_id: str, expected_media_uri: Optional[str] = Query(None)):
     store = _get_outbound_store()
     try:
         campaign = await store.get_campaign(campaign_id)
@@ -2823,6 +2872,8 @@ async def preview_consent_wav(campaign_id: str):
         raise HTTPException(status_code=404, detail="Campaign not found")
 
     media_uri = (campaign.get("consent_media_uri") or "").strip()
+    if isinstance(expected_media_uri, str) and expected_media_uri != _media_view(campaign_id, "consent_media_uri", media_uri):
+        raise HTTPException(status_code=409, detail="The saved recording changed; refresh the campaign before previewing it.")
     ulaw_data = _read_media_ulaw(media_uri)
 
     wav_bytes = _ulaw_to_wav_bytes(ulaw_data)

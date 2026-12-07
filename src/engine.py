@@ -1,6 +1,8 @@
 # AI-NOTICE:Schema-Version=0.1
 # AI-NOTICE:License=AGPL-3.0-or-later
 # AI-NOTICE:Project=Ava
+# P10 exceptions: existing async event handlers retain their cohesive lifecycle;
+# runtime guards use explicit checks, and cleanup retries yield with bounded backoff.
 
 import asyncio
 import contextlib
@@ -3927,16 +3929,20 @@ class Engine:
         if tasks is None:
             tasks = self._outbound_preparation_cleanup_tasks = set()
         async def settle():
-            released = await self.outbound_store.release_leased_lead(
-                str(lead.get("id") or ""), attempt_id=attempt_id, reason=reason,
-                permanent_error=permanent_error, **guard,
-            )
-            # A canceled lead or successor lease may stay unchanged while this
-            # exact old attempt is closed. Retain metadata only if the attempt
-            # remains unfinished (including uncertain committed admission).
-            if released or await self.outbound_store.get_active_attempt_runtime_context(attempt_id) is None:
-                self._outbound_attempt_meta_by_attempt_id.pop(attempt_id, None)
-            return released
+            delay = 0.1
+            while True:
+                try:
+                    released = await self.outbound_store.release_leased_lead(
+                        str(lead.get("id") or ""), attempt_id=attempt_id, reason=reason,
+                        permanent_error=permanent_error, **guard,
+                    )
+                    if released or await self.outbound_store.get_active_attempt_runtime_context(attempt_id) is None:
+                        self._outbound_attempt_meta_by_attempt_id.pop(attempt_id, None)
+                    return released
+                except (sqlite3.Error, OSError):
+                    logger.warning("Prepared outbound attempt settlement pending", attempt_id=attempt_id)
+                    await asyncio.sleep(delay)
+                    delay = min(2.0, delay * 2)
 
         task = asyncio.create_task(settle())
         tasks.add(task)
@@ -5240,6 +5246,7 @@ class Engine:
         # Cancellation can create retained release tasks. Observe them only
         # after the scheduler had a chance to hand off its exact lease owner.
         tasks = set(getattr(self, "_outbound_preparation_cleanup_tasks", set()))
+        tasks.update(getattr(self, "_caller_setup_cleanup_tasks", {}).values())
         if tasks:
             _done, tasks = await asyncio.wait(tasks, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
         if tasks or (task is not None and not task.done()):
@@ -7984,11 +7991,11 @@ class Engine:
         except ValueError:
             return None
 
-    async def _cleanup_caller_setup_bridge(self, channel_id: str) -> None:
+    async def _cleanup_caller_setup_bridge_once(self, channel_id, expected_owner=None):
         owners = getattr(self, "_caller_setup_bridge_owners", {})
         owned = owners.get(channel_id)
-        if owned is None:
-            return
+        if owned is None or (expected_owner is not None and owned is not expected_owner):
+            return None
         bridge_id, verified = owned
         removed = bridge_id is None
         if bridge_id is not None:
@@ -7996,36 +8003,104 @@ class Engine:
                 removed = await self.ari_client.destroy_bridge(bridge_id)
             except Exception:
                 removed = False
-        # Retain this exact pre-session owner until removal and hangup settle.
-        # A replacement session/attempt must never be hung up by its predecessor.
         if owners.get(channel_id) is not owned:
-            return
+            return None
         current_session = await self.session_store.get_by_call_id(channel_id)
-        same_outbound = (
-            not verified
-            or getattr(self, "_outbound_attempt_meta_by_channel_id", {}).get(channel_id) is verified
-        )
+        if owners.get(channel_id) is not owned:
+            return None
+        entry = getattr(self, "_caller_setup_bridge_entries", {}).get(channel_id)
+        current_entry = getattr(self, "_caller_setup_entries", {}).get(channel_id)
+        same_entry = (entry is None or
+                      (not entry.get("superseded") and (current_entry is None or current_entry is entry)))
+        same_outbound = (not verified or
+                        getattr(self, "_outbound_attempt_meta_by_channel_id", {}).get(channel_id) is verified)
+        acks = getattr(self, "_caller_setup_hangup_acks", None)
+        if acks is None:
+            acks = self._caller_setup_hangup_acks = {}
         hung_up = True
-        if current_session is None and same_outbound:
+        if current_session is None and same_outbound and same_entry and acks.get(channel_id) is not owned:
             try:
                 hung_up = await self.ari_client.hangup_channel(channel_id)
             except Exception:
                 hung_up = False
+        # A sibling cleanup may have retired this owner during hangup.
+        if owners.get(channel_id) is not owned:
+            return None
         bridges = getattr(self, "bridges", {})
-        if removed and bridge_id is not None:
-            if bridges.get(channel_id) == bridge_id:
-                bridges.pop(channel_id, None)
+        if removed and bridge_id is not None and bridges.get(channel_id) == bridge_id:
+            bridges.pop(channel_id, None)
         if removed and hung_up is True:
             owners.pop(channel_id, None)
-        else:
-            if removed:
-                owners[channel_id] = (None, verified)
-            logger.error(
-                "Caller setup cleanup is unconfirmed; retaining ownership",
-                call_id=channel_id, bridge_id=bridge_id,
-            )
+            getattr(self, "_caller_setup_bridge_entries", {}).pop(channel_id, None)
+            acks.pop(channel_id, None)
+            return None
+        remaining = (None, verified) if removed and bridge_id is not None else owned
+        owners[channel_id] = remaining
+        if hung_up is True:
+            acks[channel_id] = remaining
+        logger.error("Caller setup cleanup is unconfirmed; retaining ownership",
+                     call_id=channel_id, bridge_id=bridge_id)
+        return remaining
+
+    async def _cleanup_caller_setup_bridge(self, channel_id: str) -> None:
+        remaining = await self._cleanup_caller_setup_bridge_once(channel_id)
+        if remaining is None:
+            return
+        tasks = getattr(self, "_caller_setup_cleanup_tasks", None)
+        if tasks is None:
+            tasks = self._caller_setup_cleanup_tasks = {}
+        existing = tasks.get(channel_id)
+        if existing is not None and not existing.done():
+            existing._setup_cleanup_state["owner"] = remaining
+            return
+        state = {"owner": remaining}
+        async def retry():
+            delay = 0.1
+            while state["owner"] is not None:
+                await asyncio.sleep(delay)
+                owned = state["owner"]
+                result = await self._cleanup_caller_setup_bridge_once(channel_id, owned)
+                if state["owner"] is owned:
+                    state["owner"] = result
+                delay = min(2.0, delay * 2)
+        task = asyncio.create_task(retry())
+        task._setup_cleanup_state = state
+        tasks[channel_id] = task
+        def finished(done):
+            if tasks.get(channel_id) is done:
+                tasks.pop(channel_id, None)
+            self._log_task_exception(done)
+        task.add_done_callback(finished)
 
     async def _handle_caller_stasis_start_hybrid(self, caller_channel_id: str, channel: dict):
+        entries = getattr(self, "_caller_setup_entries", None)
+        if entries is None:
+            entries = self._caller_setup_entries = {}
+        previous = entries.get(caller_channel_id)
+        stamp = self._stasis_instant(channel.get("_stasis_entry_id"))
+        if previous is not None:
+            prior = self._stasis_instant(previous["timestamp"])
+            if stamp is None or prior is None or stamp <= prior:
+                return  # Duplicate or older event while this entry is being admitted.
+            previous["retired"] = previous["superseded"] = True
+        entry = {"timestamp": channel.get("_stasis_entry_id"), "retired": False,
+                 "superseded": False, "task": asyncio.current_task()}
+        entries[caller_channel_id] = entry
+        try:
+            if previous is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(asyncio.gather(
+                        previous["task"], return_exceptions=True)), 30.0)
+                except asyncio.TimeoutError:
+                    logger.error("Returning caller is waiting for prior setup custody", call_id=caller_channel_id)
+                    return
+            if not entry["retired"]:
+                await self._handle_caller_stasis_start_hybrid_owned(caller_channel_id, channel)
+        finally:
+            if entries.get(caller_channel_id) is entry:
+                entries.pop(caller_channel_id)
+
+    async def _handle_caller_stasis_start_hybrid_owned(self, caller_channel_id: str, channel: dict):
         """Handle caller channel entering Stasis - Hybrid ARI approach."""
         caller_info = channel.get('caller', {})
         logger.info("🎯 HYBRID ARI - Caller channel entered Stasis", 
@@ -8111,12 +8186,16 @@ class Engine:
                 await self.ari_client.hangup_channel(caller_channel_id)
                 return
         
+        setup_entry = getattr(self, "_caller_setup_entries", {}).get(caller_channel_id)
+        if setup_entry is not None and setup_entry["retired"]:
+            return
         setup_owners = getattr(self, "_caller_setup_bridge_owners", None)
         if setup_owners is None:
             setup_owners = self._caller_setup_bridge_owners = {}
         if caller_channel_id in setup_owners:
             await self._cleanup_caller_setup_bridge(caller_channel_id)
-            return
+            if caller_channel_id in setup_owners:
+                return
         session_registered = False
         try:
             # Answer the caller (inbound) or skip (outbound already answered)
@@ -8139,7 +8218,14 @@ class Engine:
                 raise RuntimeError("Failed to create mixing bridge")
             # Own the bridge before add-channel can fail or teardown can race.
             self.bridges[caller_channel_id] = bridge_id
-            setup_owners[caller_channel_id] = (bridge_id, verified_outbound)
+            setup_owner = (bridge_id, verified_outbound)
+            setup_owners[caller_channel_id] = setup_owner
+            if not hasattr(self, "_caller_setup_bridge_entries"):
+                self._caller_setup_bridge_entries = {}
+            self._caller_setup_bridge_entries[caller_channel_id] = setup_entry
+            if setup_entry is not None and setup_entry["retired"]:
+                await self._cleanup_caller_setup_bridge(caller_channel_id)
+                return
             if verified_outbound and (
                 getattr(self, "_outbound_attempt_meta_by_channel_id", {}).get(caller_channel_id) is not verified_outbound
                 or "completion_result" in verified_outbound
@@ -8147,6 +8233,7 @@ class Engine:
                 if await self.ari_client.destroy_bridge(bridge_id):
                     self.bridges.pop(caller_channel_id, None)
                     setup_owners.pop(caller_channel_id, None)
+                    self._caller_setup_bridge_entries.pop(caller_channel_id, None)
                     return
                 raise RuntimeError("retired outbound bridge removal was not confirmed")
             logger.info("🎯 HYBRID ARI - Step 2: ✅ Bridge created", 
@@ -8158,6 +8245,11 @@ class Engine:
                        channel_id=caller_channel_id, 
                        bridge_id=bridge_id)
             caller_success = await self.ari_client.add_channel_to_bridge(bridge_id, caller_channel_id)
+            if ((setup_entry is not None and setup_entry["retired"])
+                    or setup_owners.get(caller_channel_id) is not setup_owner):
+                if setup_owners.get(caller_channel_id) is setup_owner:
+                    await self._cleanup_caller_setup_bridge(caller_channel_id)
+                return
             if not caller_success:
                 raise RuntimeError("Failed to add caller channel to bridge")
             logger.info("🎯 HYBRID ARI - Step 3: ✅ Caller added to bridge", 
@@ -8210,9 +8302,15 @@ class Engine:
                     call_id=caller_channel_id,
                     exc_info=True,
                 )
+            if setup_entry is not None:
+                setup_entry["session"] = session
             await self._save_session(session, new=True)
             session_registered = True
             setup_owners.pop(caller_channel_id, None)
+            self._caller_setup_bridge_entries.pop(caller_channel_id, None)
+            if setup_entry is not None and setup_entry["retired"]:
+                await self._cleanup_call(caller_channel_id, expected_session=session)
+                return
 
             # Read called_number: cache (from ChannelVarSet events) > GET request > "unknown"
             # The cache is populated from DIALED_NUMBER and __FROM_DID ChannelVarSet events
@@ -13261,6 +13359,14 @@ class Engine:
         stasis_end_timestamp: Optional[str] = None,
     ) -> None:
         """Shared cleanup for StasisEnd/ChannelDestroyed paths."""
+        setup = getattr(self, "_caller_setup_entries", {}).get(channel_or_call_id)
+        if setup is not None:
+            ended = self._stasis_instant(stasis_end_timestamp)
+            entered = self._stasis_instant(setup["timestamp"])
+            if ended is not None and entered is not None and ended < entered:
+                return
+            if expected_session is None or setup.get("session") is expected_session:
+                setup["retired"] = True
         self._invalidate_local_ingress(channel_or_call_id)
         resolved_call_id = None  # Track for finally block cleanup
         cleanup_owned = False
