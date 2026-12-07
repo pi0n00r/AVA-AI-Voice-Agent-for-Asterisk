@@ -41,7 +41,7 @@ usage() {
 Usage:
   sudo bash scripts/update-recover.sh [options]
 
-For a stuck upgrade, use a verified corrected 7.7.6 or 8.x release or RC tag
+For a stuck upgrade, use a verified maintained v7.7.7 release tag
 from the upgrade guide. Choose 7.7.6 for the first hop or 8.x for the major hop.
 Do not use the v7.7.5 script or substitute main. If no corrected tag is
 available, stop and get upgrade help. Run this only after v7.7.7 is published:
