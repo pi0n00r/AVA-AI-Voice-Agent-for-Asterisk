@@ -49,6 +49,22 @@ docker compose pull
 docker compose up -d
 ```
 
+After changing `.env` values used by outbound remote media, keep campaign
+scheduling stopped and recreate Engine and Admin together before saving or
+starting a campaign:
+
+```bash
+docker compose up -d --force-recreate ai_engine admin_ui
+```
+
+This ensures both services use the same media mode and origin. A plain container
+restart does not reload `env_file` values.
+
+Changing the media mode or origin, or rotating the signing key, does not rewrite
+saved campaign URLs. Before scheduling resumes, reselect each enabled consent and
+voicemail prompt, save the campaign, and run Start again. See the remote-PBX media
+procedure in `docs/INSTALLATION.md` for the complete sequence.
+
 `SOURCE.txt` identifies the exact maintained-fork source. Verify every packaged
 file before installation with:
 
@@ -58,7 +74,11 @@ sha256sum --check PACKAGE-MANIFEST.sha256
 
 Persistent data lives in named Docker volumes and the package's `config/`,
 `models/`, `data/`, `logs/`, and `asterisk_media/` directories. The installer
-does not replace an existing `.env` or `config/ai-agent.yaml`.
+does not replace an existing `.env` or `config/ai-agent.yaml`. Include
+`data/pbx-probes` in recovery custody: these private records track unfinished
+remote probe cleanup and are not disposable cache files. HTTP media support
+requires the PBX cold-fetch and overlapping-playback checks described in
+`docs/INSTALLATION.md`; a green cached Start probe alone is insufficient.
 
 The WebUI container mounts the Docker socket so its service controls work. That
 grants host-level Docker authority; expose the WebUI only through a trusted LAN,

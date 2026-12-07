@@ -25,7 +25,6 @@ import sqlite3
 from weakref import WeakValueDictionary
 from collections import deque
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import TYPE_CHECKING, Dict, Any, Optional, List, Set, Tuple, Callable, Awaitable, NamedTuple
 
 # Simple audio capture system removed - not used in production
@@ -120,7 +119,7 @@ from .core.rita_outbound_context import (
     project_rita_context, rita_context_url, rita_outbound_greeting, unknown_rita_context,
 )
 from .core.outbound_config import consent_gate_enabled, voicemail_drop_enabled
-from .core.outbound_schedule import normalize_outbound_daily_window
+from .core.outbound_schedule import normalize_outbound_daily_window, outbound_campaign_in_window
 from .core.outbound_store import get_outbound_store, outbound_flag_enabled
 from .utils.audio_capture import AudioCaptureManager
 from .utils.diagnostic_paths import DEFAULT_DIAGNOSTIC_CAPTURE_DIR
@@ -3149,101 +3148,9 @@ class Engine:
 
     def _outbound_campaign_in_window(self, campaign: Dict[str, Any], now_utc: datetime) -> bool:
         """Check campaign run window + daily window (timezone-aware, supports cross-midnight)."""
-        try:
-            campaign_id = str(campaign.get("id") or "").strip() or None
-            if now_utc.tzinfo is None:
-                logger.warning(
-                    "Outbound campaign window rejected: current time is timezone-naive",
-                    campaign_id=campaign_id,
-                )
-                return False
-
-            tz_name = str(campaign.get("timezone") or "UTC").strip() or "UTC"
-            try:
-                tz = ZoneInfo(tz_name)
-            except (ZoneInfoNotFoundError, ValueError):
-                logger.warning(
-                    "Outbound campaign window rejected: invalid timezone",
-                    campaign_id=campaign_id,
-                    timezone=tz_name,
-                )
-                return False
-
-            # Optional absolute run window (UTC ISO strings)
-            run_start = (campaign.get("run_start_at_utc") or "").strip()
-            run_end = (campaign.get("run_end_at_utc") or "").strip()
-            run_start_dt: Optional[datetime] = None
-            run_end_dt: Optional[datetime] = None
-            if run_start:
-                try:
-                    run_start_dt = datetime.fromisoformat(run_start.replace("Z", "+00:00"))
-                    if run_start_dt.tzinfo is None:
-                        run_start_dt = run_start_dt.replace(tzinfo=timezone.utc)
-                    run_start_dt = run_start_dt.astimezone(timezone.utc)
-                except Exception:
-                    logger.warning(
-                        "Outbound campaign window rejected: invalid absolute start",
-                        campaign_id=campaign_id,
-                        run_start_at_utc=run_start,
-                    )
-                    return False
-            if run_end:
-                try:
-                    run_end_dt = datetime.fromisoformat(run_end.replace("Z", "+00:00"))
-                    if run_end_dt.tzinfo is None:
-                        run_end_dt = run_end_dt.replace(tzinfo=timezone.utc)
-                    run_end_dt = run_end_dt.astimezone(timezone.utc)
-                except Exception:
-                    logger.warning(
-                        "Outbound campaign window rejected: invalid absolute end",
-                        campaign_id=campaign_id,
-                        run_end_at_utc=run_end,
-                    )
-                    return False
-
-            if run_start_dt and run_end_dt and run_start_dt > run_end_dt:
-                logger.warning(
-                    "Outbound campaign window rejected: absolute start is after end",
-                    campaign_id=campaign_id,
-                    run_start_at_utc=run_start,
-                    run_end_at_utc=run_end,
-                )
-                return False
-
-            normalized_now_utc = now_utc.astimezone(timezone.utc)
-            if run_start_dt and normalized_now_utc < run_start_dt:
-                return False
-            if run_end_dt and normalized_now_utc > run_end_dt:
-                return False
-
-            local_now = now_utc.astimezone(tz)
-            raw_start_s = str(campaign.get("daily_window_start_local") or "09:00")
-            raw_end_s = str(campaign.get("daily_window_end_local") or "17:00")
-            start_s = self._normalize_outbound_daily_window(raw_start_s, "09:00")
-            end_s = self._normalize_outbound_daily_window(raw_end_s, "17:00")
-            if start_s is None or end_s is None:
-                self._warn_outbound_daily_window_rejected(
-                    campaign_id=campaign_id,
-                    start_value=raw_start_s,
-                    end_value=raw_end_s,
-                )
-                return False
-            start_h, start_m = (int(p) for p in start_s.split(":", 1))
-            end_h, end_m = (int(p) for p in end_s.split(":", 1))
-            start_t = (start_h * 60) + start_m
-            end_t = (end_h * 60) + end_m
-            now_t = (local_now.hour * 60) + local_now.minute
-
-            # Preserve the existing documented behavior: equal values mean a 24-hour window.
-            if start_t == end_t:
-                return True
-            if end_t > start_t:
-                return start_t <= now_t <= end_t
-            # Cross-midnight window
-            return (now_t >= start_t) or (now_t <= end_t)
-        except Exception:
-            logger.warning("Outbound campaign window rejected after unexpected validation error", exc_info=True)
-            return False
+        return outbound_campaign_in_window(
+            campaign, now_utc, warn_invalid_daily=self._warn_outbound_daily_window_rejected
+        )
 
     def _outbound_build_amd_opts(self, amd_options: Dict[str, Any]) -> str:
         """
@@ -3821,13 +3728,88 @@ class Engine:
                             continue
 
                         for lead in leads:
+                            lead = dict(lead)
+                            leased_campaign = lead.pop("_campaign_snapshot", None)
                             lead_id = str(lead.get("id") or "")
+                            lease_updated_at = str(lead.get("updated_at_utc") or "")
+                            lease_token = str(lead.get("lease_token") or "")
+                            release_guard = (
+                                {"expected_lease_token": lease_token}
+                                if lease_token
+                                else {"expected_lease_updated_at": lease_updated_at}
+                            )
+                            if (
+                                not isinstance(leased_campaign, dict)
+                                or str(leased_campaign.get("id") or "") != campaign_id
+                            ):
+                                if lead_id and (lease_token or lease_updated_at):
+                                    await self.outbound_store.release_leased_lead(
+                                        lead_id,
+                                        **release_guard,
+                                        reason="Leased lead was missing its campaign snapshot",
+                                    )
+                                continue
                             phone = str(lead.get("phone_number") or "").strip()
                             if not lead_id or not phone:
+                                if lead_id and (lease_token or lease_updated_at):
+                                    await self.outbound_store.release_leased_lead(
+                                        lead_id,
+                                        **release_guard,
+                                        reason="Leased lead was missing its dial target",
+                                    )
+                                continue
+                            # The campaign can change after the scheduler's
+                            # initial poll but before the transactional lease.
+                            # Recheck the lease-time schedule before creating
+                            # any attempt or making an ARI request.
+                            if not self._outbound_campaign_in_window(
+                                leased_campaign, datetime.now(timezone.utc)
+                            ):
+                                await self.outbound_store.release_leased_lead(
+                                    lead_id,
+                                    **release_guard,
+                                    reason="Campaign calling window changed before dialing",
+                                )
+                                continue
+
+                            leased_max_concurrent = max(
+                                1,
+                                min(
+                                    5,
+                                    int(leased_campaign.get("max_concurrent") or 1),
+                                ),
+                            )
+                            lease_capacity, _lease_inflight, _lease_active = (
+                                await self._outbound_campaign_capacity(
+                                    campaign_id, leased_max_concurrent
+                                )
+                            )
+                            leased_min_interval = max(
+                                0,
+                                int(
+                                    leased_campaign.get(
+                                        "min_interval_seconds_between_calls"
+                                    )
+                                    or 0
+                                ),
+                            )
+                            lease_last_dial = float(
+                                self._outbound_last_dial_ts.get(campaign_id, 0.0) or 0.0
+                            )
+                            if lease_capacity <= 0 or (
+                                leased_min_interval > 0
+                                and (time.time() - lease_last_dial)
+                                < float(leased_min_interval)
+                            ):
+                                await self.outbound_store.release_leased_lead(
+                                    lead_id,
+                                    **release_guard,
+                                    reason="Campaign concurrency or pacing changed before dialing",
+                                )
                                 continue
 
                             context_name, routing_method = self._outbound_agent_selector(
-                                campaign, lead
+                                leased_campaign, lead
                             )
                             # Best-effort provider resolution for metadata/UI.
                             resolved_context_provider = None
@@ -3848,7 +3830,17 @@ class Engine:
                                 lead_id,
                                 context=context_name,
                                 provider=resolved_context_provider,
+                                expected_campaign=leased_campaign,
+                                expected_lease_updated_at=lease_updated_at,
+                                expected_lease_token=lease_token or None,
                             )
+                            if not attempt_id:
+                                await self.outbound_store.release_leased_lead(
+                                    lead_id,
+                                    **release_guard,
+                                    reason="Campaign or lease changed before attempt creation",
+                                )
+                                continue
                             self._outbound_attempt_meta_by_attempt_id[attempt_id] = {
                                 "attempt_id": attempt_id,
                                 "campaign_id": campaign_id,
@@ -3862,17 +3854,9 @@ class Engine:
                                 "created_at_ts": time.time(),
                             }
 
-                            marked = await self.outbound_store.mark_lead_dialing(lead_id, attempt_id=attempt_id)
-                            if not marked:
-                                await self.outbound_store.finish_attempt(
-                                    attempt_id,
-                                    outcome="canceled",
-                                    error_message="Lead not leased (state transition failed)",
-                                )
-                                self._outbound_attempt_meta_by_attempt_id.pop(attempt_id, None)
-                                continue
-
-                            await self._outbound_originate_attempt(campaign, lead, attempt_id)
+                            await self._outbound_originate_attempt(
+                                leased_campaign, lead, attempt_id
+                            )
                             self._outbound_last_dial_ts[campaign_id] = time.time()
                             # Respect pacing: only one lead per tick for MVP.
                             break
@@ -3904,166 +3888,186 @@ class Engine:
         except Exception:
             logger.error("Outbound scheduler crashed", exc_info=True)
 
+    async def _outbound_release_prepared_attempt(self, lead, attempt_id, reason, *, permanent_error=False):
+        token = str(lead.get("lease_token") or "")
+        guard = {"expected_lease_token": token} if token else {
+            "expected_lease_updated_at": lead.get("updated_at_utc")
+        }
+        tasks = getattr(self, "_outbound_preparation_cleanup_tasks", None)
+        if tasks is None:
+            tasks = self._outbound_preparation_cleanup_tasks = set()
+        async def settle():
+            released = await self.outbound_store.release_leased_lead(
+                str(lead.get("id") or ""), attempt_id=attempt_id, reason=reason,
+                permanent_error=permanent_error, **guard,
+            )
+            # A canceled lead or successor lease may stay unchanged while this
+            # exact old attempt is closed. Retain metadata only if the attempt
+            # remains unfinished (including uncertain committed admission).
+            if released or await self.outbound_store.get_active_attempt_runtime_context(attempt_id) is None:
+                self._outbound_attempt_meta_by_attempt_id.pop(attempt_id, None)
+            return released
+
+        task = asyncio.create_task(settle())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        task.add_done_callback(self._log_task_exception)
+        return await asyncio.shield(task)
+
     async def _outbound_originate_attempt(self, campaign: Dict[str, Any], lead: Dict[str, Any], attempt_id: str) -> None:
-        """Originate a leased+marked lead via configurable Local/ routing."""
+        """Prepare a leased lead, commit dial admission, then issue originate."""
         campaign_id = str(campaign.get("id") or "")
         lead_id = str(lead.get("id") or "")
         phone = str(lead.get("phone_number") or "").strip()
-        if not (campaign_id and lead_id and phone):
-            return
-
-        # FreePBX outbound patterns typically don't match E.164 '+'; normalize for Local dialing.
-        dial_phone = "".join(ch for ch in phone if (ch.isdigit() or ch in ("+", "*", "#")))
-        if dial_phone.startswith("+"):
-            dial_phone = dial_phone[1:]
-        dial_phone = dial_phone.strip()
-        if not dial_phone:
-            dial_phone = phone.lstrip("+").strip()
-
-        context_name, routing_method = self._outbound_agent_selector(campaign, lead)
-        custom_vars = lead.get("custom_vars")
-        if custom_vars is None:
-            custom_vars = {}
-        lead_name = str(lead.get("name") or "").strip() or None
-
-        # If an Agent declares a monolithic provider (e.g., google_live), honor it by setting
-        # AI_PROVIDER on the originated channel. This prevents pipeline defaults from taking over
-        # when the dialplan does not explicitly set AI_PROVIDER.
-        context_provider = None
         try:
-            ctx_cfg = self.transport_orchestrator.get_context_config(
-                context_name, routing_method
-            )
-            context_provider = getattr(ctx_cfg, "provider", None) if ctx_cfg else None
-        except Exception:
+            if not (campaign_id and lead_id and phone):
+                raise ValueError("Outbound preparation requires campaign, lead and phone")
+            # FreePBX outbound patterns typically don't match E.164 '+'; normalize for Local dialing.
+            dial_phone = "".join(ch for ch in phone if (ch.isdigit() or ch in ("+", "*", "#")))
+            if dial_phone.startswith("+"):
+                dial_phone = dial_phone[1:]
+            dial_phone = dial_phone.strip()
+            if not dial_phone:
+                dial_phone = phone.lstrip("+").strip()
+
+            context_name, routing_method = self._outbound_agent_selector(campaign, lead)
+            custom_vars = lead.get("custom_vars")
+            if custom_vars is None:
+                custom_vars = {}
+            lead_name = str(lead.get("name") or "").strip() or None
+
+            # If an Agent declares a monolithic provider (e.g., google_live), honor it by setting
+            # AI_PROVIDER on the originated channel. This prevents pipeline defaults from taking over
+            # when the dialplan does not explicitly set AI_PROVIDER.
             context_provider = None
-        if isinstance(context_provider, str):
-            context_provider = context_provider.strip()
-        resolved_context_provider = context_provider
-        if resolved_context_provider and resolved_context_provider not in self.providers:
-            resolved_context_provider = None
-
-        amd_opts = ""
-        try:
-            amd_opts = self._outbound_build_amd_opts(campaign.get("amd_options") or {})
-        except Exception:
-            amd_opts = ""
-
-        def _sound_uri_to_playback_path(uri: str) -> str:
-            u = (uri or "").strip()
-            if not u:
-                return ""
-            if u.startswith("sound:"):
-                return u.split("sound:", 1)[1]
-            return u
-
-        voicemail_enabled = voicemail_drop_enabled(campaign.get("voicemail_drop_enabled"))
-        consent_enabled = consent_gate_enabled(campaign.get("consent_enabled"))
-        consent_timeout = int(campaign.get("consent_timeout_seconds") or 5)
-        if consent_timeout < 1:
-            consent_timeout = 5
-        if consent_timeout > 30:
-            consent_timeout = 30
-        consent_media_uri = str(campaign.get("consent_media_uri") or "").strip()
-
-        caller_id_num = self._outbound_extension_identity
-        caller_id_name = str(os.getenv("AAVA_OUTBOUND_CALLERID_NAME", "Asterisk AI")).strip() or "Asterisk AI"
-        caller_id_header = f"{caller_id_name} <{caller_id_num}>"
-
-        channel_vars: Dict[str, Any] = {
-            "AAVA_OUTBOUND": "1",
-            "AAVA_CAMPAIGN_ID": campaign_id,
-            "AAVA_LEAD_ID": lead_id,
-            "AAVA_ATTEMPT_ID": attempt_id,
-            "AAVA_OUTBOUND_PHONE": phone,
-            **self._outbound_routing_channel_vars(context_name, routing_method),
-            # Honor Agent provider by default for outbound calls (unless dialplan overrides later).
-            **({"AI_PROVIDER": resolved_context_provider} if resolved_context_provider else {}),
-            # Ensure the called party sees our configured outbound identity.
-            "CALLERID(num)": caller_id_num,
-            "CALLERID(name)": caller_id_name,
-            "__CALLERID(num)": caller_id_num,
-            "__CALLERID(name)": caller_id_name,
-        }
-        # FreePBX-specific routing vars (AMPUSER/FROMEXTEN are not used by ViciDial or generic Asterisk).
-        if self._outbound_pbx_type == "freepbx":
-            channel_vars["AMPUSER"] = caller_id_num
-            channel_vars["FROMEXTEN"] = caller_id_num
-            channel_vars["__AMPUSER"] = caller_id_num
-            channel_vars["__FROMEXTEN"] = caller_id_num
-        if lead_name:
-            channel_vars["AAVA_LEAD_NAME"] = lead_name
-        channel_vars["AAVA_VM_ENABLED"] = "1" if voicemail_enabled else "0"
-        channel_vars["AAVA_CONSENT_ENABLED"] = "1" if consent_enabled else "0"
-        channel_vars["AAVA_CONSENT_TIMEOUT"] = str(consent_timeout)
-        if consent_enabled:
-            playback = _sound_uri_to_playback_path(consent_media_uri) or "beep"
-            channel_vars["AAVA_CONSENT_PLAYBACK"] = playback
-        if amd_opts:
-            channel_vars["AAVA_AMD_OPTS"] = amd_opts
-        try:
-            custom_vars_json = self._serialize_outbound_custom_vars(custom_vars)
-        except ValueError as exc:
-            error_message = str(exc)
-            logger.warning(
-                "Outbound originate rejected invalid custom_vars",
-                campaign_id=campaign_id,
-                lead_id=lead_id,
-                attempt_id=attempt_id,
-                error=error_message,
-            )
-            await self.outbound_store.finish_attempt(
-                attempt_id,
-                outcome="error",
-                error_message=error_message,
-            )
             try:
-                await self.outbound_store.set_lead_state(
-                    lead_id,
-                    state="failed",
-                    last_outcome="error",
+                ctx_cfg = self.transport_orchestrator.get_context_config(
+                    context_name, routing_method
                 )
+                context_provider = getattr(ctx_cfg, "provider", None) if ctx_cfg else None
             except Exception:
-                logger.error(
-                    "Failed to persist invalid custom_vars lead state",
-                    campaign_id=campaign_id,
-                    lead_id=lead_id,
-                    attempt_id=attempt_id,
-                    exc_info=True,
-                )
-            self._outbound_attempt_meta_by_attempt_id.pop(attempt_id, None)
-            return
-        channel_vars["AAVA_CUSTOM_VARS_JSON"] = custom_vars_json
-        meta = self._outbound_attempt_meta_by_attempt_id.get(attempt_id)
-        if isinstance(meta, dict):
-            meta["custom_vars_json"] = custom_vars_json
+                context_provider = None
+            if isinstance(context_provider, str):
+                context_provider = context_provider.strip()
+            resolved_context_provider = context_provider
+            if resolved_context_provider and resolved_context_provider not in self.providers:
+                resolved_context_provider = None
 
-        # Local/ channels can create two halves (;1 / ;2). Ensure our outbound control vars
-        # survive any Local channel boundary by also setting the inherited variants.
-        # (Asterisk treats leading underscores as variable-inheritance hints.)
-        _inherit_keys = [
-            "AAVA_OUTBOUND",
-            "AAVA_CAMPAIGN_ID",
-            "AAVA_LEAD_ID",
-            "AAVA_ATTEMPT_ID",
-            "AAVA_OUTBOUND_PHONE",
-            "AI_AGENT",
-            "AI_CONTEXT",
-            "AI_PROVIDER",
-            "AAVA_VM_ENABLED",
-            "AAVA_CONSENT_ENABLED",
-            "AAVA_CONSENT_TIMEOUT",
-            "AAVA_CONSENT_PLAYBACK",
-            "AAVA_AMD_OPTS",
-            "AAVA_CUSTOM_VARS_JSON",
-            "AAVA_LEAD_NAME",
-        ]
-        for key in _inherit_keys:
-            if key in channel_vars and f"__{key}" not in channel_vars:
-                channel_vars[f"__{key}"] = channel_vars[key]
+            amd_opts = ""
+            try:
+                amd_opts = self._outbound_build_amd_opts(campaign.get("amd_options") or {})
+            except Exception:
+                amd_opts = ""
 
-        endpoint = await self._outbound_choose_endpoint(dial_phone)
-        app_args = f"outbound,{attempt_id},{campaign_id},{lead_id}"
+            def _sound_uri_to_playback_path(uri: str) -> str:
+                u = (uri or "").strip()
+                if not u:
+                    return ""
+                if u.startswith("sound:"):
+                    return u.split("sound:", 1)[1]
+                return u
+
+            voicemail_enabled = voicemail_drop_enabled(campaign.get("voicemail_drop_enabled"))
+            consent_enabled = consent_gate_enabled(campaign.get("consent_enabled"))
+            consent_timeout = int(campaign.get("consent_timeout_seconds") or 5)
+            if consent_timeout < 1:
+                consent_timeout = 5
+            if consent_timeout > 30:
+                consent_timeout = 30
+            consent_media_uri = str(campaign.get("consent_media_uri") or "").strip()
+
+            caller_id_num = self._outbound_extension_identity
+            caller_id_name = str(os.getenv("AAVA_OUTBOUND_CALLERID_NAME", "Asterisk AI")).strip() or "Asterisk AI"
+            caller_id_header = f"{caller_id_name} <{caller_id_num}>"
+
+            channel_vars: Dict[str, Any] = {
+                "AAVA_OUTBOUND": "1",
+                "AAVA_CAMPAIGN_ID": campaign_id,
+                "AAVA_LEAD_ID": lead_id,
+                "AAVA_ATTEMPT_ID": attempt_id,
+                "AAVA_OUTBOUND_PHONE": phone,
+                **self._outbound_routing_channel_vars(context_name, routing_method),
+                # Honor Agent provider by default for outbound calls (unless dialplan overrides later).
+                **({"AI_PROVIDER": resolved_context_provider} if resolved_context_provider else {}),
+                # Ensure the called party sees our configured outbound identity.
+                "CALLERID(num)": caller_id_num,
+                "CALLERID(name)": caller_id_name,
+                "__CALLERID(num)": caller_id_num,
+                "__CALLERID(name)": caller_id_name,
+            }
+            # FreePBX-specific routing vars (AMPUSER/FROMEXTEN are not used by ViciDial or generic Asterisk).
+            if self._outbound_pbx_type == "freepbx":
+                channel_vars["AMPUSER"] = caller_id_num
+                channel_vars["FROMEXTEN"] = caller_id_num
+                channel_vars["__AMPUSER"] = caller_id_num
+                channel_vars["__FROMEXTEN"] = caller_id_num
+            if lead_name:
+                channel_vars["AAVA_LEAD_NAME"] = lead_name
+            channel_vars["AAVA_VM_ENABLED"] = "1" if voicemail_enabled else "0"
+            channel_vars["AAVA_CONSENT_ENABLED"] = "1" if consent_enabled else "0"
+            channel_vars["AAVA_CONSENT_TIMEOUT"] = str(consent_timeout)
+            if consent_enabled:
+                playback = _sound_uri_to_playback_path(consent_media_uri) or "beep"
+                channel_vars["AAVA_CONSENT_PLAYBACK"] = playback
+            if amd_opts:
+                channel_vars["AAVA_AMD_OPTS"] = amd_opts
+            custom_vars_json = self._serialize_outbound_custom_vars(custom_vars)
+            channel_vars["AAVA_CUSTOM_VARS_JSON"] = custom_vars_json
+            meta = self._outbound_attempt_meta_by_attempt_id.get(attempt_id)
+            if isinstance(meta, dict):
+                meta["custom_vars_json"] = custom_vars_json
+
+            # Local/ channels can create two halves (;1 / ;2). Ensure our outbound control vars
+            # survive any Local channel boundary by also setting the inherited variants.
+            # (Asterisk treats leading underscores as variable-inheritance hints.)
+            _inherit_keys = [
+                "AAVA_OUTBOUND",
+                "AAVA_CAMPAIGN_ID",
+                "AAVA_LEAD_ID",
+                "AAVA_ATTEMPT_ID",
+                "AAVA_OUTBOUND_PHONE",
+                "AI_AGENT",
+                "AI_CONTEXT",
+                "AI_PROVIDER",
+                "AAVA_VM_ENABLED",
+                "AAVA_CONSENT_ENABLED",
+                "AAVA_CONSENT_TIMEOUT",
+                "AAVA_CONSENT_PLAYBACK",
+                "AAVA_AMD_OPTS",
+                "AAVA_CUSTOM_VARS_JSON",
+                "AAVA_LEAD_NAME",
+            ]
+            for key in _inherit_keys:
+                if key in channel_vars and f"__{key}" not in channel_vars:
+                    channel_vars[f"__{key}"] = channel_vars[key]
+
+            endpoint = await self._outbound_choose_endpoint(dial_phone)
+            app_args = f"outbound,{attempt_id},{campaign_id},{lead_id}"
+
+            # Endpoint discovery can block. Pause, schedule and lease changes before
+            # this commit must prevent dialing; afterward this call is admitted.
+            lease_token = str(lead.get("lease_token") or "")
+            lease_updated_at = lead.get("updated_at_utc")
+            marked = await self.outbound_store.mark_lead_dialing(
+                lead_id,
+                attempt_id=attempt_id,
+                expected_campaign=campaign,
+                expected_lease_updated_at=lease_updated_at,
+                expected_lease_token=lease_token or None,
+            )
+            if not marked:
+                await self._outbound_release_prepared_attempt(lead, attempt_id, "Campaign or lease changed before dialing")
+                return
+        except BaseException as exc:
+            # The store refuses to release a generation whose admission may
+            # already have committed while its executor await was cancelled.
+            await self._outbound_release_prepared_attempt(
+                lead, attempt_id, "Outbound preparation failed",
+                permanent_error=isinstance(exc, ValueError),
+            )
+            if isinstance(exc, ValueError):
+                return
+            raise
 
         logger.info(
             "Outbound originate",

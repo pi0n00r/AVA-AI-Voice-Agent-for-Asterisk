@@ -867,6 +867,8 @@ async def test_restart_while_ringing_recovers_campaign_ai_agent_routing_and_hand
         {
             "name": "Restart Ringing",
             "timezone": "UTC",
+            "daily_window_start_local": "00:00",
+            "daily_window_end_local": "00:00",
             "default_context": "sales",
             "agent_routing_method": "ai_agent",
             "voicemail_drop_enabled": False,
@@ -874,6 +876,11 @@ async def test_restart_while_ringing_recovers_campaign_ai_agent_routing_and_hand
         }
     )
     await store.import_leads_csv(campaign["id"], b"name,phone_number\nAlice,+15552223333\n")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
     lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
     # Simulate legacy lead agent_routing_method column while context_override is absent.
     with sqlite3.connect(db_path) as conn:
@@ -920,6 +927,8 @@ async def test_restart_during_amd_hop_recovers_and_enforces_policy(
         {
             "name": f"Restart AMD {scenario}",
             "timezone": "UTC",
+            "daily_window_start_local": "00:00",
+            "daily_window_end_local": "00:00",
             "default_context": "sales",
             "agent_routing_method": "ai_agent",
             "voicemail_drop_enabled": False,
@@ -927,6 +936,11 @@ async def test_restart_during_amd_hop_recovers_and_enforces_policy(
         }
     )
     await store.import_leads_csv(campaign["id"], b"name,phone_number\nBob,+15553334444\n")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
     lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
     attempt_id = await store.create_attempt(campaign["id"], lead["id"], context="sales")
     assert await store.mark_lead_dialing(lead["id"], attempt_id=attempt_id)
@@ -969,9 +983,17 @@ async def test_restart_during_amd_hop_fails_closed_on_missing_or_corrupt_metadat
     db_path = str(tmp_path / f"restart_amd_fail_{case}.db")
     store = OutboundStore(db_path=db_path)
     campaign = await store.create_campaign(
-        {"name": "Restart AMD Fail", "timezone": "UTC", "default_context": "sales"}
+        {
+            "name": "Restart AMD Fail", "timezone": "UTC", "default_context": "sales",
+            "daily_window_start_local": "00:00", "daily_window_end_local": "00:00",
+        }
     )
     await store.import_leads_csv(campaign["id"], b"name,phone_number\nBob,+15553334444\n")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE outbound_campaigns SET status='running' WHERE id=?",
+            (campaign["id"],),
+        )
     lead = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
     attempt_id = await store.create_attempt(campaign["id"], lead["id"], context="sales")
     assert await store.mark_lead_dialing(lead["id"], attempt_id=attempt_id)

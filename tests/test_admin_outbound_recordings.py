@@ -218,6 +218,10 @@ async def test_start_recording_guards_preserve_disabled_and_legacy_defaults(monk
                 "run_end_at_utc": campaign.get("run_end_at_utc"),
                 "daily_window_start_local": campaign.get("daily_window_start_local"),
                 "daily_window_end_local": campaign.get("daily_window_end_local"),
+                "max_concurrent": campaign.get("max_concurrent"),
+                "min_interval_seconds_between_calls": campaign.get(
+                    "min_interval_seconds_between_calls"
+                ),
             },
             "require_pending_leads": True,
         }
@@ -284,6 +288,28 @@ async def test_running_campaign_patch_checks_merged_recording_and_preserves_setu
 
 
 @pytest.mark.asyncio
+async def test_start_preserves_nondefault_concurrency_and_zero_interval(tmp_path, monkeypatch):
+    from src.core.outbound_store import OutboundStore
+
+    monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    store = OutboundStore(db_path=str(tmp_path / "history.db"))
+    monkeypatch.setattr(outbound, "_get_outbound_store", lambda: store)
+    campaign = await store.create_campaign({
+        "name": "Nondefault scheduling", "voicemail_drop_enabled": False,
+        "max_concurrent": 2, "min_interval_seconds_between_calls": 0,
+    })
+    await store.import_leads_csv(campaign["id"], b"phone_number\n1001\n")
+
+    result = await outbound.set_campaign_status(campaign["id"], outbound.CampaignStatusRequest(status="running"))
+
+    assert result["status"] == "running"
+    saved = await store.get_campaign(campaign["id"])
+    assert saved["status"] == "running"
+    assert saved["max_concurrent"] == 2
+    assert saved["min_interval_seconds_between_calls"] == 0
+
+
+@pytest.mark.asyncio
 async def test_start_revalidates_after_concurrent_patch_changes_api_snapshot(tmp_path, monkeypatch):
     from src.core.outbound_store import OutboundStore
 
@@ -293,13 +319,13 @@ async def test_start_revalidates_after_concurrent_patch_changes_api_snapshot(tmp
     campaign = await store.create_campaign({"name": "Synthetic stale API snapshot", "voicemail_drop_enabled": False})
     cid = campaign["id"]
     await store.import_leads_csv(cid, b"phone_number\n1001\n")
-    original_stats = store.campaign_stats
-    async def stats_after_concurrent_edit(campaign_id):
+    original_qualify = outbound._qualify_start_media
+    async def qualify_after_concurrent_edit(*args, **kwargs):
         # The API has already loaded the disabled campaign. A separate writer
         # enables voicemail during setup before the status transaction begins.
-        await editor.update_campaign(campaign_id, {"voicemail_drop_enabled": True, "voicemail_drop_media_uri": ""})
-        return await original_stats(campaign_id)
-    monkeypatch.setattr(store, "campaign_stats", stats_after_concurrent_edit)
+        await editor.update_campaign(cid, {"voicemail_drop_enabled": True, "voicemail_drop_media_uri": ""})
+        return await original_qualify(*args, **kwargs)
+    monkeypatch.setattr(outbound, "_qualify_start_media", qualify_after_concurrent_edit)
     monkeypatch.setattr(outbound, "_get_outbound_store", lambda: store)
     with pytest.raises(HTTPException) as exc:
         await outbound.set_campaign_status(cid, outbound.CampaignStatusRequest(status="running"))
@@ -465,6 +491,8 @@ async def test_start_guard_rejects_expired_deadline_before_status_write(monkeypa
     [
         {"status": "stopped"},
         {"daily_window_start_local": "10:00"},
+        {"max_concurrent": 2},
+        {"min_interval_seconds_between_calls": 30},
     ],
 )
 async def test_start_rejects_concurrent_stop_or_schedule_change(
@@ -481,14 +509,15 @@ async def test_start_rejects_concurrent_stop_or_schedule_change(
     cid = campaign["id"]
     await store.import_leads_csv(cid, b"phone_number\n1001\n")
 
-    async def change_during_stats(campaign_id):
+    original_qualify = outbound._qualify_start_media
+    async def change_during_qualification(*args, **kwargs):
         if "status" in concurrent_change:
-            await editor.set_campaign_status(campaign_id, concurrent_change["status"])
+            await editor.set_campaign_status(cid, concurrent_change["status"])
         else:
-            await editor.update_campaign(campaign_id, concurrent_change)
-        return {"lead_states": {"pending": 1}}
+            await editor.update_campaign(cid, concurrent_change)
+        return await original_qualify(*args, **kwargs)
 
-    monkeypatch.setattr(store, "campaign_stats", change_during_stats)
+    monkeypatch.setattr(outbound, "_qualify_start_media", change_during_qualification)
     monkeypatch.setattr(outbound, "_get_outbound_store", lambda: store)
 
     with pytest.raises(HTTPException) as exc:
@@ -503,7 +532,8 @@ async def test_start_rejects_concurrent_stop_or_schedule_change(
         assert saved["status"] == "stopped"
     else:
         assert saved["status"] == "draft"
-        assert saved["daily_window_start_local"] == "10:00"
+        key, value = next(iter(concurrent_change.items()))
+        assert saved[key] == value
 
 
 @pytest.mark.asyncio
