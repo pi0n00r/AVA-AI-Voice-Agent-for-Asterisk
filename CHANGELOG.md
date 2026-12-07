@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Selected upstream fixes
+
+- Update targets peel annotated tags to their commits; completed or failed CLI updates remove their lock while holding it. Crashed updates retain their lock for reconciliation (upstream #951).
+
 ## [7.7.6.1] - 2026-12-07
 
 Small maintained-fork errata release on exact fleet v7.7.6
