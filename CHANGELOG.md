@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.6.1] - 2026-12-07
+
+Small maintained-fork errata release on exact fleet v7.7.6
+(ac59ca088cacd76d71291bf9bec6827c104f913f). No v7.7.7 imports or new 8.x
+readiness/features are included. The previously proposed outbound runtime stack
+was withdrawn at Gary's direction after review found new failure cases.
+
+### Fixed
+
+- Accept the fleet's four-component maintenance version in the CLI, recovery
+  bundle builder, both recovery identity readers, and release checks.
+- Resolve recovery CLI/artifacts from the maintained fork. Keep the external
+  storage exception limited to a verified forward v7.7.6 maintenance hop.
+- Preserve an operator's existing default consent/voicemail recordings on Admin
+  restart; seed a bundled default only when its destination is absent.
+- Redact consent-playback channel-variable values from structured logs.
+
+The call engine, outbound scheduler/store, remote-media API and deployment
+layout match the v7.7.6 baseline. GPU Kokoro/STT support is retained. This release
+does not qualify production calls or change LKG. See the
+[release notes](docs/releases/v7.7.6.1.md).
+
 ## [7.7.6] - 2026-12-05
 
 Align the maintained fork with upstream 7.7.6 while retaining its deployment,

@@ -64,7 +64,7 @@ var (
 	gitSafeDirectory     string
 )
 
-var semverTagRe = regexp.MustCompile(`^(v)?([0-9]+\.[0-9]+\.[0-9]+)$`)
+var semverTagRe = regexp.MustCompile(`^(v)?([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)$`)
 
 func normalizeSemverTagRef(ref string) (string, bool) {
 	r := strings.TrimSpace(ref)
