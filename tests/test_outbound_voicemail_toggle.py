@@ -1,6 +1,7 @@
 """Offline regressions for the campaign checkbox through AMD completion."""
 
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -122,6 +123,8 @@ async def test_saved_checkbox_api_sqlite_start_restart_and_amd(tmp_path, monkeyp
     from services import remote_pbx_media
 
     monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
+    monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "local")
     monkeypatch.setattr(remote_pbx_media, "MEDIA_ROOT", tmp_path / "media")
     db_path = str(tmp_path / "history.db")
     store = OutboundStore(db_path=db_path)
@@ -161,6 +164,13 @@ async def test_saved_checkbox_api_sqlite_start_restart_and_amd(tmp_path, monkeyp
     attempt_id = await store.create_attempt(campaign_id, lead["id"], context="default")
     meta = await store.get_active_attempt_runtime_context(attempt_id)
     engine = _make_engine(store, meta)
+    original_originate = engine.ari_client.originate_channel
+    async def checked_originate(*args, **kwargs):
+        with sqlite3.connect(db_path) as connection:
+            assert connection.execute("SELECT state FROM outbound_leads WHERE id=?", (lead["id"],)).fetchone()[0] == "dialing"
+            assert connection.execute("SELECT dialing_started_at_utc FROM outbound_attempts WHERE id=?", (attempt_id,)).fetchone()[0] is not None
+        return await original_originate(*args, **kwargs)
+    engine.ari_client.originate_channel = AsyncMock(side_effect=checked_originate)
     await engine._outbound_originate_attempt(campaign, lead, attempt_id)
     variables = engine.ari_client.originate_channel.await_args.kwargs["channel_vars"]
     assert variables["AAVA_VM_ENABLED"] == str(int(enabled))

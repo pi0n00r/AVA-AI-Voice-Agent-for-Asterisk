@@ -579,8 +579,15 @@ one delivery contract before using outbound consent or voicemail prompts:
 1. `AAVA_REMOTE_MEDIA_MODE=local`: use this only when PBX and Ava share one host
    but ARI is addressed through a non-loopback interface. Ordinary loopback installs
    may leave the setting unset.
-2. `AAVA_REMOTE_MEDIA_MODE=shared`: mount Ava's `asterisk_media/ai-generated`
-   directory at the PBX's `/var/lib/asterisk/sounds/ai-generated`. Campaign start
+2. `AAVA_REMOTE_MEDIA_MODE=shared`: for a source checkout, mount Ava's
+   `asterisk_media/ai-generated` directory at the PBX's
+   `/var/lib/asterisk/sounds/ai-generated`. The standalone Docker package instead
+   stores uploads in its `ava-media` named volume, mounted at
+   `/mnt/asterisk_media` in Admin. Share that volume's `ai-generated` directory,
+   or replace the `ava-media` mounts in every Compose service that uses it with
+   the same explicit shared bind mount. The package's host `asterisk_media`
+   directory is not the named volume. Verify the effective mounts with
+   `docker compose config` before copying or sharing media. Campaign start
    plays the exact selected URI on an empty ARI holding bridge and waits for it to
    finish. For `sound:ai-generated/` prompts it also requires the local Ava file.
    If a prompt is missing, check Ava's mount and file permissions, then confirm the
@@ -672,8 +679,8 @@ running Engine rather than following an un-applied `.env` edit.
 
 For remote shared and HTTP modes, campaign start creates empty ARI holding bridges,
 waits for Asterisk to finish each enabled prompt, and removes the playbacks and bridges
-before dialing. Checks run concurrently under one 50-second deadline and reserve
-cleanup time. HTTP checks use Asterisk's read-only `CURL()` function to fetch a
+before dialing. Each enabled prompt is checked and cleaned up serially under one
+100-second deadline, with time reserved for cleanup of both prompts. HTTP checks use Asterisk's read-only `CURL()` function to fetch a
 short-lived signed text marker on a temporary internal ARI channel created without
 dialing; both assigned Local-channel IDs are removed afterward. This avoids adding a
 probe file to the media cache. Start then plays the exact saved immutable media
@@ -684,7 +691,7 @@ media download on every Start.
 The 20-second prompt playback budget leaves ten seconds of the Engine's
 30-second confirmation window for fetch and playback setup; a successful Start checks
 the route but cannot guarantee that a later network fetch will complete in the same
-time. Keep a 60-second-or-longer proxy request path. This qualifies the selected media
+time. Keep a 120-second-or-longer proxy request path. This qualifies the selected media
 route without originating a call.
 
 ### Remote-media compatibility and probe recovery

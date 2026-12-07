@@ -26,7 +26,7 @@ def _redact_media_signature_target(target: str) -> str:
     for part in query.split("&"):
         raw_key, equals, _raw_value = part.partition("=")
         try:
-            is_signature = unquote_plus(raw_key).lower() == "signature"
+            is_signature = unquote_plus(raw_key).lower() in {"signature", "media_uri"}
         except ValueError:
             is_signature = False
         redacted_parts.append(
@@ -45,7 +45,9 @@ class _MediaSignatureAccessLogFilter(logging.Filter):
         if not isinstance(args, tuple) or len(args) < 3:
             return True
         target = args[2]
-        if not isinstance(target, str) or "/api/pbx-media/" not in target:
+        if not isinstance(target, str) or not any(path in target for path in (
+            "/api/pbx-media/", "/api/outbound/recordings/preview.wav"
+        )):
             return True
         redacted = _redact_media_signature_target(target)
         if redacted != target:

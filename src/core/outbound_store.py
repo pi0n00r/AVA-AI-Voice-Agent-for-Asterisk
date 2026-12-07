@@ -358,6 +358,7 @@ class OutboundStore:
             consent_dtmf TEXT,
             consent_result TEXT,
             context TEXT,
+            routing_method TEXT,
             provider TEXT,
             call_history_call_id TEXT,
             error_message TEXT
@@ -473,6 +474,8 @@ class OutboundStore:
             cur.execute("ALTER TABLE outbound_attempts ADD COLUMN consent_result TEXT")
         if "context" not in acols:
             cur.execute("ALTER TABLE outbound_attempts ADD COLUMN context TEXT")
+        if "routing_method" not in acols:
+            cur.execute("ALTER TABLE outbound_attempts ADD COLUMN routing_method TEXT")
         if "provider" not in acols:
             cur.execute("ALTER TABLE outbound_attempts ADD COLUMN provider TEXT")
 
@@ -802,6 +805,7 @@ class OutboundStore:
         cancel_pending: bool = False,
         expected_start_media: Optional[Dict[str, Any]] = None,
         require_pending_leads: bool = False,
+        pretransaction_guard: Optional[Callable[[], Optional[Callable[[], None]]]] = None,
         precommit_guard: Optional[
             Callable[[], Optional[Callable[[], None]]]
         ] = None,
@@ -814,84 +818,89 @@ class OutboundStore:
             raise ValueError("invalid status")
 
         def _sync():
-            with self._lock:
-                conn = self._get_connection()
-                postcommit_cleanup: Optional[Callable[[], None]] = None
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    now = _utcnow_iso()
-                    current = conn.execute(
-                        "SELECT * FROM outbound_campaigns WHERE id=?", (campaign_id,)
-                    ).fetchone()
-                    if current is None:
-                        raise KeyError("campaign not found")
-                    if status == "running":
-                        current_campaign = dict(current)
-                        if (
-                            expected_start_media is not None
-                            and _campaign_start_snapshot(current_campaign)
-                            != _campaign_start_snapshot(expected_start_media)
-                        ):
-                            raise ValueError("campaign changed during start verification")
-                        # Recover only expired leases with no attempt in this
-                        # generation and no live/uncertain older attempt.
-                        conn.execute(
-                            """
-                            UPDATE outbound_leads
-                            SET state='pending', leased_until_utc=NULL,
-                                lease_token=NULL, updated_at_utc=?
-                            WHERE campaign_id=? AND state='leased'
-                              AND leased_until_utc IS NOT NULL
-                              AND leased_until_utc<=?
-                              AND NOT EXISTS (
-                                SELECT 1 FROM outbound_attempts a
-                                WHERE a.lead_id=outbound_leads.id AND (
-                                    a.ended_at_utc IS NULL
-                                    OR a.lease_token=outbound_leads.lease_token
-                                    OR a.started_at_utc>=outbound_leads.updated_at_utc
-                                )
-                              )
-                            """,
-                            (now, campaign_id, now),
-                        )
-                        if require_pending_leads:
-                            pending = conn.execute(
-                                """
-                                SELECT COUNT(*) AS count
-                                FROM outbound_leads
-                                WHERE campaign_id = ? AND state = 'pending'
-                                """,
-                                (campaign_id,),
-                            ).fetchone()
-                            if pending is None or int(pending["count"] or 0) <= 0:
-                                raise ValueError("no pending leads to dial")
-                        validate_voicemail_recording(current_campaign)
-                        if precommit_guard is not None:
-                            postcommit_cleanup = precommit_guard()
-                    cur = conn.execute(
-                        "UPDATE outbound_campaigns SET status = ?, updated_at_utc = ? WHERE id = ?",
-                        (status, now, campaign_id),
-                    )
-                    if cur.rowcount == 0:
-                        raise KeyError("campaign not found")
-                    if status == "stopped" and cancel_pending:
-                        conn.execute(
-                            """
-                            UPDATE outbound_leads
-                            SET state = 'canceled', leased_until_utc = NULL,
-                                lease_token = NULL, updated_at_utc = ?
-                            WHERE campaign_id = ? AND state IN ('pending', 'leased')
-                            """,
-                            (now, campaign_id),
-                        )
-                    conn.commit()
-                finally:
+            release_pretransaction = pretransaction_guard() if pretransaction_guard else None
+            try:
+                with self._lock:
+                    conn = self._get_connection()
+                    postcommit_cleanup: Optional[Callable[[], None]] = None
                     try:
-                        conn.close()
+                        conn.execute("BEGIN IMMEDIATE")
+                        now = _utcnow_iso()
+                        current = conn.execute(
+                            "SELECT * FROM outbound_campaigns WHERE id=?", (campaign_id,)
+                        ).fetchone()
+                        if current is None:
+                            raise KeyError("campaign not found")
+                        if status == "running":
+                            current_campaign = dict(current)
+                            if (
+                                expected_start_media is not None
+                                and _campaign_start_snapshot(current_campaign)
+                                != _campaign_start_snapshot(expected_start_media)
+                            ):
+                                raise ValueError("campaign changed during start verification")
+                            # Recover only expired leases with no attempt in this
+                            # generation and no live/uncertain older attempt.
+                            conn.execute(
+                                """
+                                UPDATE outbound_leads
+                                SET state='pending', leased_until_utc=NULL,
+                                    lease_token=NULL, updated_at_utc=?
+                                WHERE campaign_id=? AND state='leased'
+                                  AND leased_until_utc IS NOT NULL
+                                  AND leased_until_utc<=?
+                                  AND NOT EXISTS (
+                                    SELECT 1 FROM outbound_attempts a
+                                    WHERE a.lead_id=outbound_leads.id AND (
+                                        a.ended_at_utc IS NULL
+                                        OR a.lease_token=outbound_leads.lease_token
+                                        OR a.started_at_utc>=outbound_leads.updated_at_utc
+                                    )
+                                  )
+                                """,
+                                (now, campaign_id, now),
+                            )
+                            if require_pending_leads:
+                                pending = conn.execute(
+                                    """
+                                    SELECT COUNT(*) AS count
+                                    FROM outbound_leads
+                                    WHERE campaign_id = ? AND state = 'pending'
+                                    """,
+                                    (campaign_id,),
+                                ).fetchone()
+                                if pending is None or int(pending["count"] or 0) <= 0:
+                                    raise ValueError("no pending leads to dial")
+                            validate_voicemail_recording(current_campaign)
+                            if precommit_guard is not None:
+                                postcommit_cleanup = precommit_guard()
+                        cur = conn.execute(
+                            "UPDATE outbound_campaigns SET status = ?, updated_at_utc = ? WHERE id = ?",
+                            (status, now, campaign_id),
+                        )
+                        if cur.rowcount == 0:
+                            raise KeyError("campaign not found")
+                        if status == "stopped" and cancel_pending:
+                            conn.execute(
+                                """
+                                UPDATE outbound_leads
+                                SET state = 'canceled', leased_until_utc = NULL,
+                                    lease_token = NULL, updated_at_utc = ?
+                                WHERE campaign_id = ? AND state IN ('pending', 'leased')
+                                """,
+                                (now, campaign_id),
+                            )
+                        conn.commit()
                     finally:
-                        if postcommit_cleanup is not None:
-                            postcommit_cleanup()
-            return self.get_campaign_sync(campaign_id)
+                        try:
+                            conn.close()
+                        finally:
+                            if postcommit_cleanup is not None:
+                                postcommit_cleanup()
+                return self.get_campaign_sync(campaign_id)
+            finally:
+                if release_pretransaction is not None:
+                    release_pretransaction()
 
         return await self._run(_sync)
 
@@ -977,7 +986,7 @@ class OutboundStore:
                                OR (l.state IN ('amd_pending','in_progress')
                                    AND l.updated_at_utc<=a.ended_at_utc
                                    AND (l.last_attempt_at_utc IS NULL OR l.last_attempt_at_utc<=a.ended_at_utc)))
-                          AND a.outcome IN ('voicemail_dropped','machine_detected','error','no_answer','busy','congestion','chanunavail','canceled')
+                          AND a.outcome IN ('voicemail_dropped','machine_detected','error','no_answer','busy','congestion','chanunavail','canceled','consent_denied','consent_timeout')
                           AND a.rowid = (
                               SELECT latest.rowid FROM outbound_attempts latest
                               WHERE latest.lead_id=l.id
@@ -988,7 +997,11 @@ class OutboundStore:
                     for terminal in terminal_leads:
                         if terminal["attempt_id"] in excluded:
                             continue
-                        state = "completed" if terminal["outcome"] in ("voicemail_dropped", "machine_detected") else "failed"
+                        state = (
+                            "completed" if terminal["outcome"] in ("voicemail_dropped", "machine_detected")
+                            else "canceled" if terminal["outcome"] in ("canceled", "consent_denied", "consent_timeout")
+                            else "failed"
+                        )
                         cur = conn.execute(
                             "UPDATE outbound_leads SET state=?, last_outcome=?, leased_until_utc=NULL, lease_token=NULL, updated_at_utc=? WHERE id=?",
                             (state, terminal["outcome"], now, terminal["lead_id"]),
@@ -1044,7 +1057,11 @@ class OutboundStore:
                                 WHERE a.id=? AND a.lead_id=outbound_leads.id
                                   AND a.rowid=(SELECT rowid FROM outbound_attempts WHERE lead_id=outbound_leads.id ORDER BY started_at_utc DESC,rowid DESC LIMIT 1)
                                   AND (
-                                    (outbound_leads.state='leased' AND outbound_leads.updated_at_utc<=a.started_at_utc)
+                                    (outbound_leads.state='leased' AND (
+                                        (a.lease_token IS NOT NULL AND a.lease_token=outbound_leads.lease_token)
+                                        OR (a.lease_token IS NULL AND outbound_leads.lease_token IS NULL
+                                            AND outbound_leads.updated_at_utc<=a.started_at_utc)
+                                    ))
                                     OR (outbound_leads.leased_until_utc IS NULL AND
                                         (outbound_leads.last_attempt_at_utc=a.started_at_utc
                                          OR (outbound_leads.state IN ('amd_pending','in_progress')
@@ -1353,7 +1370,8 @@ class OutboundStore:
                             == expected_lease_token
                         )
                         and (
-                            expected_lease_updated_at is None
+                            expected_lease_token is not None
+                            or expected_lease_updated_at is None
                             or str(lead["updated_at_utc"] or "")
                             == expected_lease_updated_at
                         )
@@ -1420,7 +1438,7 @@ class OutboundStore:
                                 lead_id,
                                 expected_lease_token,
                                 expected_lease_token,
-                                expected_lease_updated_at,
+                                None if expected_lease_token is not None else expected_lease_updated_at,
                                 expected_lease_updated_at,
                             ),
                         )
@@ -2142,6 +2160,7 @@ class OutboundStore:
         lead_id: str,
         *,
         context: Optional[str] = None,
+        routing_method: Optional[str] = None,
         provider: Optional[str] = None,
         expected_campaign: Optional[Dict[str, Any]] = None,
         expected_lease_updated_at: Optional[str] = None,
@@ -2149,6 +2168,9 @@ class OutboundStore:
     ) -> Optional[str]:
         if not self._enabled:
             raise RuntimeError("OutboundStore disabled")
+
+        if routing_method is not None and routing_method not in {"ai_agent", "ai_context"}:
+            raise ValueError("invalid attempt routing method")
 
         def _sync():
             attempt_id = str(uuid.uuid4())
@@ -2165,7 +2187,7 @@ class OutboundStore:
                     now = now_dt.isoformat()
                     lead = conn.execute(
                         "SELECT campaign_id, state, leased_until_utc, "
-                        "lease_token, updated_at_utc FROM outbound_leads "
+                        "lease_token, updated_at_utc, context_override, agent_routing_method FROM outbound_leads "
                         "WHERE id=?",
                         (lead_id,),
                     ).fetchone()
@@ -2214,13 +2236,26 @@ class OutboundStore:
                         ):
                             conn.rollback()
                             return None
+                    saved_routing_method = routing_method
+                    if saved_routing_method is None:
+                        # Compatibility callers resolve the pair here, once,
+                        # under the same transaction as attempt creation.
+                        route_campaign = conn.execute(
+                            "SELECT default_context, agent_routing_method FROM outbound_campaigns WHERE id=?", (campaign_id,)
+                        ).fetchone()
+                        if lead is not None and lead["context_override"] and lead["context_override"] == context:
+                            saved_routing_method = _normalize_agent_routing_method(lead["agent_routing_method"], "ai_context")
+                        elif route_campaign is not None and route_campaign["default_context"] == context:
+                            saved_routing_method = _normalize_agent_routing_method(route_campaign["agent_routing_method"], "ai_context")
+                        else:
+                            saved_routing_method = "ai_context"  # Legacy explicit context API.
                     conn.execute(
                         """
-                        INSERT INTO outbound_attempts (id, campaign_id, lead_id, started_at_utc, context, provider, lease_token)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO outbound_attempts (id, campaign_id, lead_id, started_at_utc, context, routing_method, provider, lease_token)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            attempt_id, campaign_id, lead_id, now, context, provider,
+                            attempt_id, campaign_id, lead_id, now, context, saved_routing_method, provider,
                             lead["lease_token"] if lead is not None and lead["state"] == "leased" else None,
                         ),
                     )
@@ -2250,14 +2285,12 @@ class OutboundStore:
                             a.campaign_id,
                             a.lead_id,
                             a.context,
+                            a.routing_method,
                             a.provider,
                             a.ari_channel_id AS channel_id,
                             l.phone_number,
                             l.name AS lead_name,
-                            l.custom_vars_json,
-                            l.context_override AS lead_context_override,
-                            l.agent_routing_method AS lead_agent_routing_method,
-                            c.agent_routing_method AS campaign_agent_routing_method
+                            l.custom_vars_json
                         FROM outbound_attempts a
                         JOIN outbound_leads l ON l.id = a.lead_id
                         JOIN outbound_campaigns c ON c.id = a.campaign_id
@@ -2283,21 +2316,11 @@ class OutboundStore:
                     else:
                         result["custom_vars_valid"] = True
                     result["custom_vars"] = custom_vars
-                    lead_context_override = _as_str(
-                        result.pop("lead_context_override", None)
-                    ).strip()
-                    lead_routing_method = result.pop("lead_agent_routing_method", None)
-                    campaign_routing_method = result.pop(
-                        "campaign_agent_routing_method", None
-                    )
-                    raw_routing_method = (
-                        lead_routing_method
-                        if lead_context_override
-                        else campaign_routing_method
-                    )
-                    result["routing_method"] = _normalize_agent_routing_method(
-                        raw_routing_method, "ai_context"
-                    )
+                    # Selector and namespace belong to the attempt. Current
+                    # campaign edits must not reinterpret an in-flight call.
+                    # Pre-migration rows have no durable namespace: reject
+                    # their automatic attach instead of guessing from today.
+                    result["routing_valid"] = result.get("routing_method") in {"ai_agent", "ai_context"}
                     return result
                 finally:
                     conn.close()

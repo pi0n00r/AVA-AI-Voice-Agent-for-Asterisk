@@ -70,7 +70,20 @@ class Ownership:
 
     def creating(self, resource: str) -> None:
         self.data["uncertain"] = sorted(set(self.data["uncertain"]) | {resource})
+        for key in ("delete_ack", "refused"):
+            self.data[key] = [r for r in self.data.get(key, []) if r != resource]
         self.save()
+
+    def settled(self, resource: str, *, evidence: str) -> None:
+        if evidence not in {"delete_ack", "refused"}:
+            raise ValueError("invalid probe settlement evidence")
+        # Keep the resource owned until a separate absence read succeeds.
+        data = {**self.data,
+            evidence: sorted(set(self.data.get(evidence, [])) | {resource}),
+            "uncertain": [r for r in self.data["uncertain"] if r != resource],
+        }
+        _write(self.path, data)
+        self.data = data
 
     def created(self, resource: str) -> None:
         self.data["uncertain"] = [r for r in self.data["uncertain"] if r != resource]
@@ -83,6 +96,8 @@ class Ownership:
     def finish(self, remaining: set[str], uncertain: set[str]) -> None:
         self.data["resources"] = sorted(remaining)
         self.data["uncertain"] = sorted(uncertain & remaining)
+        for key in ("delete_ack", "refused"):
+            self.data[key] = sorted(set(self.data.get(key, [])) & remaining)
         self.data["phase"] = "cleanup"
         try:
             with _directory_lock(self.path.parent) as root:
@@ -146,6 +161,13 @@ def _read_record(path: Path) -> dict:
         and len(set(resources)) == len(resources)
         and isinstance(uncertain, list) and all(isinstance(r, str) for r in uncertain)
         and set(uncertain) <= set(resources)
+        and all(
+            isinstance(data.get(key, []), list)
+            and all(isinstance(r, str) for r in data.get(key, []))
+            and set(data.get(key, [])) <= set(resources)
+            and not set(data.get(key, [])).intersection(uncertain)
+            for key in ("delete_ack", "refused")
+        )
     )
     if valid and application is not None:
         valid = isinstance(application, str) and re.fullmatch(r"aava-route-probe-[0-9a-f]{32}", application)

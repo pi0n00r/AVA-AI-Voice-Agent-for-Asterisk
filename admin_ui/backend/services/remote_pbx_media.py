@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -35,7 +36,9 @@ _media_read_reapers: set[asyncio.Task] = set()
 # The Engine waits 30 seconds for voicemail playback completion. Leave ten
 # seconds for the PBX to fetch and begin HTTP media before that live boundary.
 REMOTE_PROMPT_MAX_SECONDS = 20
-START_QUALIFICATION_TIMEOUT_SECONDS = 50
+# Two enabled prompts, each with a <=20s recording, route check and cleanup.
+# The bound is shared across serialization, final file checks and DB admission.
+START_QUALIFICATION_TIMEOUT_SECONDS = 100
 START_QUALIFICATION_CLEANUP_RESERVE_SECONDS = 10
 
 
@@ -277,7 +280,26 @@ async def _reap_media_read_worker(process: asyncio.subprocess.Process) -> None:
     # A cancelled communicate() can leave stdout paused above the transport
     # high-water mark. Release capacity only after successful drain/reap; an
     # unexpected cleanup error must not advertise a still-owned slot as free.
-    await process.communicate()
+    retry_delay = 0.25
+    while True:
+        try:
+            await process.communicate()
+            break
+        except Exception:
+            logging.getLogger(__name__).exception("Media reader drain failed; retaining cleanup ownership")
+            try:
+                if process.returncode is None:
+                    process.kill()
+                # A failed communicate may leave a readable pipe behind. Do
+                # not publish capacity until both EOF and child exit are known.
+                if process.stdout is not None:
+                    await process.stdout.read()
+                await process.wait()
+                break
+            except Exception:
+                logging.getLogger(__name__).exception("Media reader reap retry required")
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 30.0)
     _release_media_read_worker()
 
 
@@ -287,7 +309,9 @@ def _retain_reader_reaper(coroutine) -> asyncio.Task:
     def finished(result: asyncio.Task) -> None:
         _media_read_reapers.discard(result)
         if not result.cancelled():
-            result.exception()
+            error = result.exception()
+            if error is not None:
+                logging.getLogger(__name__).error("Media reader cleanup failed", exc_info=(type(error), error, error.__traceback__))
     task.add_done_callback(finished)
     return task
 
@@ -743,9 +767,14 @@ def looks_like_ava_media_uri(media_uri: str) -> bool:
         parsed = urlsplit(uri[6:])
     except ValueError:
         return False
-    if "/api/pbx-media/" not in parsed.path:
+    segments = parsed.path.rsplit("/", 2)
+    # The content-addressed path and signature are the Ava issuance protocol,
+    # including installations using a custom base path that has since changed.
+    # Ordinary third-party HTTP media remains outside this shape.
+    has_revision = len(segments) == 3 and _SHA256_HEX.fullmatch(segments[-2])
+    if "/api/pbx-media/" not in parsed.path and not has_revision:
         return False
-    name = unquote(parsed.path.rsplit("/", 1)[-1])
+    name = unquote(segments[-1])
     try:
         validate_filename(name)
     except ValueError:

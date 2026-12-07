@@ -5,9 +5,9 @@ outbound safety-net channel-variable writes, bounded read-back reconciliation,
 consent enforcement on AMD return, and restart recovery across the AMD hop.
 This record is not a release validation gate: live PBX scenarios that have not
 yet been executed against Asterisk are explicitly marked **NOT RUN** until live
-call-ID evidence is collected before merge. The automated suites listed below
-have not been run for this revision either; their gates stay **NOT RUN** until a
-CI job or attached run output for this exact revision supports a result.
+call-ID evidence is collected before production acceptance. The automated cases below passed in the PR61 correction matrix (639 tests),
+with 511 further shared-routing checks. See the v7.8.0 candidate validation
+record and its exact source/test receipt; these results do not qualify calls.
 
 ## Candidate
 
@@ -33,24 +33,25 @@ CI job or attached run output for this exact revision supports a result.
 
 | Scenario | Call ID / evidence | Result |
 |---|---|---|
-| HUMAN (consent disabled): post-answer safety-net writes verified and routed to selected Agent | Live PBX pass required before merge; automated lifecycle covered by `test_happy_path_answer_to_amd_to_human[0]` | NOT RUN — live Asterisk call-ID pass pending |
-| HUMAN (consent accepted): `AAVA_CONSENT_ENABLED="1"` read-back confirmed, DTMF `1` accepted, Agent connected | Live PBX pass required before merge; automated lifecycle covered by `test_happy_path_answer_to_amd_to_human[1]` | NOT RUN — live Asterisk call-ID pass pending |
-| Consent denied (`2`) and consent timeout (no DTMF): idempotent `canceled` cleanup without AI attach | Live PBX pass required before merge; automated lifecycle covered by `test_consent_denied_and_timeout_use_idempotent_completion_with_retries` | NOT RUN — live Asterisk call-ID pass pending |
-| MACHINE (voicemail drop enabled and disabled): `AAVA_VM_ENABLED` verified and voicemail policy honored | Live PBX pass required before merge; automated lifecycle covered by `test_happy_path_answer_to_amd_to_machine` | NOT RUN — live Asterisk call-ID pass pending |
-| Required post-answer variable rejected (`4xx`) or unconfirmed (`5xx`/read-back failure): fails closed before AMD | `test_explicit_4xx_rejection_on_required_var_fails_closed`; `test_indeterminate_write_reconciles_when_readback_matches`; `test_indeterminate_write_missing_var_retries_once`; `test_indeterminate_write_and_indeterminate_readback_retains_ownership_and_fails_closed` | NOT RUN — automated test, result pending a recorded run; expected: automated verification of rejection, read-back reconciliation, single retry, and fail-closed cleanup |
-| Channel disappearance (`404 Channel not found`) on required, recoverable, or optional write | `test_channel_disappearance_404_aborts_amd_even_for_optional_vars` | NOT RUN — automated test, result pending a recorded run; expected: aborts AMD handoff, records actionable error, and cleans up idempotently |
-| Consent fail-closed guarantees (campaign lookup/flag error, `AAVA_CONSENT_ENABLED` read-back mismatch, `skipped`/empty HUMAN return) | `test_post_answer_campaign_lookup_or_flag_error_fails_closed`; `test_consent_enabled_readback_mismatch_fails_closed_even_after_204_write`; `test_human_amd_return_blocks_skipped_or_empty_consent_when_enabled`; `test_human_amd_return_fails_closed_when_campaign_unavailable_or_corrupt` | NOT RUN — automated test, result pending a recorded run; expected: never degrades enabled consent to disabled/default HUMAN path |
-| Recoverable metadata hydration on HUMAN attach (`AAVA_CAMPAIGN_ID`, `AAVA_LEAD_ID`, `AAVA_OUTBOUND_PHONE`) | `test_explicit_4xx_non404_rejection_on_recoverable_or_optional_warns_without_values_and_continues`; `test_hybrid_attach_hydrates_missing_recoverable_metadata` | NOT RUN — automated test, result pending a recorded run; expected: warns without leaking raw values and hydrates missing fields from attempt/lead state |
-| Engine restart while ringing and across AMD dialplan hop | `test_restart_while_ringing_recovers_campaign_ai_agent_routing_and_hands_off`; `test_restart_during_amd_hop_recovers_and_enforces_policy`; `test_restart_during_amd_hop_fails_closed_on_missing_or_corrupt_metadata` | NOT RUN — automated test, result pending a recorded run; expected: preserves campaign vs. lead `agent_routing_method` and enforces policy fail-closed |
+| HUMAN (consent disabled): post-answer safety-net writes verified and routed to selected Agent | Live PBX pass required before production acceptance; automated lifecycle covered by `test_happy_path_answer_to_amd_to_human[0]` | NOT RUN — live Asterisk call-ID pass pending |
+| HUMAN (consent accepted): `AAVA_CONSENT_ENABLED="1"` read-back confirmed, DTMF `1` accepted, Agent connected | Live PBX pass required before production acceptance; automated lifecycle covered by `test_happy_path_answer_to_amd_to_human[1]` | NOT RUN — live Asterisk call-ID pass pending |
+| Consent denied (`2`) and consent timeout (no DTMF): idempotent `canceled` cleanup without AI attach | Live PBX pass required before production acceptance; automated lifecycle covered by `test_consent_denied_and_timeout_use_idempotent_completion_with_retries` | NOT RUN — live Asterisk call-ID pass pending |
+| MACHINE (voicemail drop enabled and disabled): `AAVA_VM_ENABLED` verified and voicemail policy honored | Live PBX pass required before production acceptance; automated lifecycle covered by `test_happy_path_answer_to_amd_to_machine` | NOT RUN — live Asterisk call-ID pass pending |
+| Required post-answer variable rejected (`4xx`) or unconfirmed (`5xx`/read-back failure): fails closed before AMD | `test_explicit_4xx_rejection_on_required_var_fails_closed`; `test_indeterminate_write_reconciles_when_readback_matches`; `test_indeterminate_write_missing_var_retries_once`; `test_indeterminate_write_and_indeterminate_readback_retains_ownership_and_fails_closed` | PASS — automated source check: automated verification of rejection, read-back reconciliation, single retry, and fail-closed cleanup |
+| Channel disappearance (`404 Channel not found`) on required, recoverable, or optional write | `test_channel_disappearance_404_aborts_amd_even_for_optional_vars` | PASS — automated source check: aborts AMD handoff, records actionable error, and cleans up idempotently |
+| Consent fail-closed guarantees (campaign lookup/flag error, `AAVA_CONSENT_ENABLED` read-back mismatch, `skipped`/empty HUMAN return) | `test_post_answer_campaign_lookup_or_flag_error_fails_closed`; `test_consent_enabled_readback_mismatch_fails_closed_even_after_204_write`; `test_human_amd_return_blocks_skipped_or_empty_consent_when_enabled`; `test_human_amd_return_fails_closed_when_campaign_unavailable_or_corrupt` | PASS — automated source check: never degrades enabled consent to disabled/default HUMAN path |
+| Recoverable metadata hydration on HUMAN attach (`AAVA_CAMPAIGN_ID`, `AAVA_LEAD_ID`, `AAVA_OUTBOUND_PHONE`) | `test_explicit_4xx_non404_rejection_on_recoverable_or_optional_warns_without_values_and_continues`; `test_hybrid_attach_hydrates_missing_recoverable_metadata` | PASS — automated source check: warns without leaking raw values and hydrates missing fields from attempt/lead state |
+| Engine restart while ringing and across AMD dialplan hop | `test_restart_while_ringing_recovers_campaign_ai_agent_routing_and_hands_off`; `test_restart_during_amd_hop_recovers_and_enforces_policy`; `test_restart_during_amd_hop_fails_closed_on_missing_or_corrupt_metadata` | PASS — automated source check: preserves the attempt-owned selector and routing namespace and enforces policy fail-closed |
 | Post-test ARI/session/channel health after live campaign pass | Pending live PBX run (`runtime/health-after.json`) | NOT RUN — live Asterisk pass pending |
 
 ## Privacy and failure evidence
 
-- **NOT RUN (automated, result pending a recorded run):** `test_post_rejection_duplicate_events_are_idempotent_and_leak_no_sensitive_values`
+- **PASS (automated source check):** `test_post_rejection_duplicate_events_are_idempotent_and_leak_no_sensitive_values`
   and `test_explicit_4xx_non404_rejection_on_recoverable_or_optional_warns_without_values_and_continues`
-  are written to confirm that neither persisted `error_message` values nor captured warning/error
-  logs ever include phone numbers, lead names, or `custom_vars` payload contents.
-- **NOT RUN (automated, result pending a recorded run):** Duplicate `ChannelDestroyed`, late `outbound_amd`, and stale-attempt
+  cover persisted `error_message` values and the captured `src.engine` diagnostic
+  calls for phone numbers, lead names and `custom_vars` payloads. They do not
+  establish redaction of all HTTP/library or container logs.
+- **PASS (automated source check):** Duplicate `ChannelDestroyed`, late `outbound_amd`, and stale-attempt
   watchdog runs after rejection are covered by tests asserting they do not overwrite `outcome="error"` or disturb a
   replacement attempt owner; failed hangup retains ownership until retry succeeds.
 
@@ -58,6 +59,9 @@ CI job or attached run output for this exact revision supports a result.
 
 - `ARIClient.set_channel_var() -> bool` retains its existing signature and return
   contract for unrelated callers (`TALK_DETECT`, VICIdial `AI_AGENT` override).
-- No SQLite schema migration or Asterisk dialplan change is required.
+- The v7.8 integration adds a nullable attempt routing namespace column through
+  the serialized SQLite migration. Existing attempts without that namespace fail
+  closed instead of guessing from a subsequently edited campaign. The deployed
+  outbound dialplan still needs the separate live acceptance gate.
 - Pause running outbound campaigns before rollback and restore the prior
   application image; no database downgrade is required.

@@ -186,8 +186,28 @@ async def test_other_safety_write_failure_cannot_skip_custom_vars_confirmation()
         "AAVA_CUSTOM_VARS_JSON",
         expected,
     )
+    engine2.ari_client.send_command.assert_any_await(
+        "GET", "channels/channel-1/variable",
+        params={"variable": "AAVA_CUSTOM_VARS_JSON"}, tolerate_statuses=[404],
+    )
+    engine2.ari_client.send_command.assert_any_await(
+        "GET", "channels/channel-1/variable",
+        params={"variable": "AAVA_OUTBOUND"}, tolerate_statuses=[404],
+    )
     engine2.ari_client.continue_in_dialplan.assert_not_awaited()
     engine2.ari_client.hangup_channel.assert_awaited_once_with("channel-1")
+
+    # A failed HTTP response can still reconcile to the required channel state.
+    engine3 = _engine(readback={"value": expected}, custom_vars=custom_vars)
+    engine3.ari_client.set_channel_var.side_effect = required_write_fail
+    engine3.ari_client.send_command.side_effect = [{"value": expected}, {"value": "1"}]
+    await engine3._handle_outbound_answered("channel-1", {"id": "channel-1"}, ["outbound", "attempt-1"])
+    engine3.ari_client.send_command.assert_any_await(
+        "GET", "channels/channel-1/variable",
+        params={"variable": "AAVA_OUTBOUND"}, tolerate_statuses=[404],
+    )
+    engine3.ari_client.continue_in_dialplan.assert_awaited_once()
+    engine3.ari_client.hangup_channel.assert_not_awaited()
 
 
 @pytest.mark.asyncio

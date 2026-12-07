@@ -60,6 +60,8 @@ type RecordingRow = {
     media_uri: string;
     filename: string;
     size_bytes?: number;
+    delivery_ready?: boolean;
+    delivery_error?: string;
 };
 
 type AudioPreviewState = {
@@ -451,7 +453,7 @@ const CallSchedulingPage = () => {
         if (selectedVoicemailEnabled && !(selectedCampaign.voicemail_drop_media_uri || '').trim()) missing.push('Voicemail recording missing');
         if (selectedConsentEnabled && !(((selectedCampaign as any).consent_media_uri || '') as string).trim()) missing.push('Consent recording missing');
         if (stats) {
-            const pending = stats.lead_states?.pending || 0;
+            const pending = (stats.lead_states?.pending || 0) + (stats.lead_states?.leased || 0);
             const canceled = stats.lead_states?.canceled || 0;
             if (pending <= 0) missing.push(`No pending leads${canceled ? ` (canceled: ${canceled})` : ''}`);
         }
@@ -1462,10 +1464,10 @@ const CallSchedulingPage = () => {
                                     {selectedCampaign.status !== 'running' ? (
                                         <button
                                             className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-sm"
-                                            disabled={!stats || (stats.lead_states?.pending || 0) <= 0}
+                                            disabled={!stats || ((stats.lead_states?.pending || 0) + (stats.lead_states?.leased || 0)) <= 0}
                                             title={
-                                                !stats ? 'Campaign statistics are not available yet.' : (stats.lead_states?.pending || 0) <= 0
-                                                    ? 'No pending leads to dial. Recycle/uncancel leads first.'
+                                                !stats ? 'Campaign statistics are not available yet.' : ((stats.lead_states?.pending || 0) + (stats.lead_states?.leased || 0)) <= 0
+                                                    ? 'No pending or leased leads. Recycle/uncancel leads first.'
                                                     : ''
                                             }
                                             onClick={() => setStatus(selectedCampaign.id, 'running')}
@@ -2267,8 +2269,8 @@ const CallSchedulingPage = () => {
                                                             <option value={currentUri}>{currentUri}</option>
                                                         )}
                                                         {recordingsLibrary.map(r => (
-                                                            <option key={r.media_uri} value={r.media_uri}>
-                                                                {r.filename}
+                                                            <option key={r.media_uri} value={r.media_uri} disabled={r.delivery_ready === false}>
+                                                                {r.filename}{r.delivery_ready === false ? ` — ${r.delivery_error || 'Delivery unavailable'}` : ''}
                                                             </option>
                                                         ))}
                                                     </select>
@@ -2386,8 +2388,8 @@ const CallSchedulingPage = () => {
                                                             <option value={currentUri}>{currentUri}</option>
                                                         )}
                                                         {recordingsLibrary.map(r => (
-                                                            <option key={r.media_uri} value={r.media_uri}>
-                                                                {r.filename}
+                                                            <option key={r.media_uri} value={r.media_uri} disabled={r.delivery_ready === false}>
+                                                                {r.filename}{r.delivery_ready === false ? ` — ${r.delivery_error || 'Delivery unavailable'}` : ''}
                                                             </option>
                                                         ))}
                                                     </select>

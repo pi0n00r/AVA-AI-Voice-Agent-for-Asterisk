@@ -3840,6 +3840,7 @@ class Engine:
                                 campaign_id,
                                 lead_id,
                                 context=context_name,
+                                routing_method=routing_method,
                                 provider=resolved_context_provider,
                                 expected_campaign=leased_campaign,
                                 expected_lease_updated_at=lease_updated_at,
@@ -4372,6 +4373,12 @@ class Engine:
             else:
                 await self._persist_outbound_completion(meta)
             return
+        if meta.get("routing_valid") is False:
+            await self._reject_outbound_answered_attempt(
+                channel_id, attempt_id, meta,
+                "outbound attempt routing namespace is unavailable after answer",
+            )
+            return
         if meta.get("custom_vars_valid") is False:
             await self._reject_outbound_answered_attempt(
                 channel_id,
@@ -4622,7 +4629,13 @@ class Engine:
             playback = consent_media_uri
             if playback.startswith("sound:"):
                 playback = playback.split("sound:", 1)[1]
-            playback = playback.strip() or "beep"
+            playback = playback.strip()
+            if not playback:
+                await self._reject_outbound_answered_attempt(
+                    channel_id, attempt_id, meta,
+                    "outbound consent recording is not configured after answer",
+                )
+                return
             if not await _apply_post_answer_var(
                 "AAVA_CONSENT_PLAYBACK",
                 playback,
@@ -4633,7 +4646,7 @@ class Engine:
             if not await _apply_post_answer_var(
                 "AAVA_CONSENT_ENABLED",
                 "0",
-                required=False,
+                required=True,
             ):
                 return
             if not await _apply_post_answer_var(
@@ -4805,6 +4818,13 @@ class Engine:
                 attempt_id,
                 None,
                 "outbound attempt metadata unavailable after AMD",
+                gate_result=gate_result,
+            )
+            return
+        if meta.get("routing_valid") is False:
+            await self._reject_outbound_answered_attempt(
+                channel_id, attempt_id, meta,
+                "outbound attempt routing namespace is unavailable after AMD",
                 gate_result=gate_result,
             )
             return
@@ -5073,6 +5093,23 @@ class Engine:
                     exc_info=True,
                 )
 
+        try:
+            attach_campaign = await self.outbound_store.get_campaign(campaign_id)
+            attach_consent = consent_gate_enabled(attach_campaign.get("consent_enabled"))
+        except Exception:
+            attach_consent = None
+        if await amd_owner_retired():
+            return
+        if attach_consent is None or (attach_consent and consent_result != "accepted"):
+            await self._reject_outbound_answered_attempt(
+                channel_id, attempt_id, meta,
+                "outbound consent was not accepted at HUMAN attach admission",
+                gate_result=gate_result,
+            )
+            return
+        meta["context"], meta["routing_method"] = ctx, routing_method
+        meta["human_routing_verified"] = True
+
         # Override caller metadata so call history shows the dialed number and uses the lead name (if present).
         phone = str(meta.get("phone_number") or "")
         lead_name = str(meta.get("lead_name") or "").strip()
@@ -5167,6 +5204,20 @@ class Engine:
         except Exception:
             logger.debug("Outbound ChannelDestroyed handler failed", exc_info=True)
 
+    async def _stop_outbound_scheduler(self, timeout_seconds: float = 5.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        task = getattr(self, "_outbound_scheduler_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+        # Cancellation can create retained release tasks. Observe them only
+        # after the scheduler had a chance to hand off its exact lease owner.
+        tasks = set(getattr(self, "_outbound_preparation_cleanup_tasks", set()))
+        if tasks:
+            _done, tasks = await asyncio.wait(tasks, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+        if tasks or (task is not None and not task.done()):
+            logger.error("Outbound shutdown cleanup still pending; durable attempt fences retained")
+
     async def stop(self, graceful_timeout: float = 30.0):
         """Disconnect from ARI and stop the engine.
         
@@ -5177,13 +5228,9 @@ class Engine:
         sessions = await self.session_store.get_all_sessions()
         active_count = len(sessions)
 
-        # Stop outbound scheduler early (it will see cancellation and exit).
-        try:
-            task = getattr(self, "_outbound_scheduler_task", None)
-            if task:
-                task.cancel()
-        except Exception:
-            pass
+        # Join cancellation and its retained preparation cleanup before the
+        # process/event loop can discard those task owners.
+        await self._stop_outbound_scheduler()
 
         # Stop background loop tasks (warm/probe, retention) so they don't run
         # after shutdown begins.
@@ -7919,7 +7966,8 @@ class Engine:
                     caller_number=caller_info.get('number'))
 
         # Outbound calls are already answered (StasisStart arrives on answer); skip answer() to avoid noisy 409s.
-        is_outbound = False
+        verified_outbound = getattr(self, "_outbound_attempt_meta_by_channel_id", {}).get(caller_channel_id)
+        is_outbound = bool(verified_outbound and verified_outbound.get("human_routing_verified"))
         try:
             resp = await self.ari_client.send_command(
                 "GET",
@@ -7930,8 +7978,8 @@ class Engine:
             if isinstance(resp, dict) and str(resp.get("value") or "").strip() == "1":
                 is_outbound = True
         except Exception:
-            is_outbound = False
-        
+            pass  # A confirmed outbound owner does not depend on another GET.
+
         # Check if call is already in progress
         existing_session = await self.session_store.get_by_call_id(caller_channel_id)
         entry_id = channel.get("_stasis_entry_id")
@@ -8004,11 +8052,26 @@ class Engine:
             else:
                 logger.info("🎯 HYBRID ARI - Step 1: Skipping answer (outbound)", channel_id=caller_channel_id)
             
+            if verified_outbound and (
+                getattr(self, "_outbound_attempt_meta_by_channel_id", {}).get(caller_channel_id) is not verified_outbound
+                or "completion_result" in verified_outbound
+            ):
+                return
             # Create bridge immediately (use default bridge_type to prevent simple_bridge optimization)
             logger.info("🎯 HYBRID ARI - Step 2: Creating bridge immediately", channel_id=caller_channel_id)
             bridge_id = await self.ari_client.create_bridge()  # Uses default: mixing,dtmf_events,proxy_media
             if not bridge_id:
                 raise RuntimeError("Failed to create mixing bridge")
+            # Own the bridge before add-channel can fail or teardown can race.
+            self.bridges[caller_channel_id] = bridge_id
+            if verified_outbound and (
+                getattr(self, "_outbound_attempt_meta_by_channel_id", {}).get(caller_channel_id) is not verified_outbound
+                or "completion_result" in verified_outbound
+            ):
+                if await self.ari_client.destroy_bridge(bridge_id):
+                    self.bridges.pop(caller_channel_id, None)
+                    return
+                raise RuntimeError("retired outbound bridge removal was not confirmed")
             logger.info("🎯 HYBRID ARI - Step 2: ✅ Bridge created", 
                        channel_id=caller_channel_id, 
                        bridge_id=bridge_id)
@@ -23915,6 +23978,7 @@ class Engine:
         """
         # Read channel variables
         channel_vars = {}
+        verified = getattr(self, "_outbound_attempt_meta_by_channel_id", {}).get(channel_id)
         for var_name in ['AI_PROVIDER', 'AI_AUDIO_PROFILE', 'AI_CONTEXT', 'AI_AGENT']:
             try:
                 resp = await self.ari_client.send_command(
@@ -23956,6 +24020,19 @@ class Engine:
                         exc_info=True,
                     )
         
+        if (getattr(session, "is_outbound", False) and verified
+                and verified.get("human_routing_verified")):
+            if (getattr(self, "_outbound_attempt_meta_by_channel_id", {}).get(channel_id) is not verified
+                    or "completion_result" in verified):
+                raise RuntimeError("outbound owner retired during profile resolution")
+            selector = str(verified.get("context") or "").strip()
+            method = verified.get("routing_method")
+            if not selector or method not in {"ai_agent", "ai_context"}:
+                raise RuntimeError("confirmed outbound routing is incomplete")
+            channel_vars.pop("AI_AGENT", None)
+            channel_vars.pop("AI_CONTEXT", None)
+            channel_vars["AI_AGENT" if method == "ai_agent" else "AI_CONTEXT"] = selector
+
         # CRITICAL: Store context_name FIRST, before any early returns
         # This ensures pipeline mode gets the context even if provider lookup fails
         # AI_AGENT (new) takes precedence over the legacy AI_CONTEXT variable.

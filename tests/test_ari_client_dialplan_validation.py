@@ -112,6 +112,9 @@ async def test_set_channel_var_checks_ari_response_status(response, expected):
         ({"status": 500}, (None, 500)),
         ({"status": 503}, (None, 503)),
         ({"status": "invalid"}, (None, None)),
+        ({"status": 204.5}, (None, None)),
+        ({"status": float("inf")}, (None, None)),
+        ({"status": "204"}, (True, 204)),
         ({"status": True}, (None, None)),
         ({"unexpected": "payload"}, (None, None)),
         (None, (None, None)),
@@ -120,7 +123,9 @@ async def test_set_channel_var_checks_ari_response_status(response, expected):
 async def test_set_channel_var_result_returns_tri_state_outcome_and_status(response, expected):
     client = _client(response)
 
-    assert await client.set_channel_var_result("chan-1", "AAVA_OUTBOUND", "1") == expected
+    outcome, status = await client.set_channel_var_result("chan-1", "AAVA_OUTBOUND", "1")
+    assert outcome is expected[0]
+    assert status == expected[1]
     client.send_command.assert_awaited_once_with(
         "POST",
         "channels/chan-1/variable",
@@ -146,3 +151,47 @@ async def test_hangup_channel_checks_ari_response_status(response, expected):
     client = _client(response)
 
     assert await client.hangup_channel("chan-1") is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["channel", "channel_id", "bridge", "bridge_id", "consent_var"])
+@pytest.mark.parametrize("failure", ["http", "transport"])
+async def test_media_client_logs_never_expose_signed_query_or_echoed_error(monkeypatch, entry, failure):
+    from unittest.mock import Mock
+    import aiohttp
+    import src.ari_client as ari_module
+
+    signature = "synthetic-private-fetch-token"
+    uri = f"sound:https://media.invalid/prompt.ulaw?signature={signature}"
+    log = Mock()
+    monkeypatch.setattr(ari_module, "logger", log)
+
+    class Response:
+        status = 409
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_):
+            return False
+        async def text(self):
+            return f"failed: {uri}"
+
+    client = ARIClient.__new__(ARIClient)
+    client.http_url = "http://pbx.invalid/ari"
+    client.http_session = Mock()
+    if failure == "http":
+        client.http_session.request.return_value = Response()
+    else:
+        client.http_session.request.side_effect = aiohttp.ClientError(uri)
+    if entry == "channel":
+        await client.play_media("channel", uri)
+    elif entry == "channel_id":
+        await client.play_media_on_channel_with_id("channel", uri, "playback")
+    elif entry == "bridge":
+        await client.play_audio_via_bridge("bridge", uri)
+    elif entry == "bridge_id":
+        await client.play_media_on_bridge_with_id("bridge", uri, "playback")
+    else:
+        await client.set_channel_var_result("channel", "AAVA_CONSENT_PLAYBACK", uri)
+    assert log.mock_calls
+    assert signature not in repr(log.mock_calls)
+    assert not any(call.kwargs.get("exc_info") for call in log.mock_calls)

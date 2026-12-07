@@ -19,6 +19,7 @@ from admin_ui.backend.agents_store import AgentsStore
 def _local_media_contract(tmp_path, monkeypatch):
     monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("AAVA_REMOTE_MEDIA_MODE", "local")
+    monkeypatch.setattr(outbound, "_media_dir", lambda: str(tmp_path / "media"))
 
 
 def test_media_ulaw_lookup_only_relaxes_extension_case(tmp_path, monkeypatch):
@@ -204,7 +205,8 @@ async def test_start_recording_guards_preserve_disabled_and_legacy_defaults(monk
         call = store.set_campaign_status.await_args
         assert call.args == ("fixture", "running")
         assert callable(call.kwargs["precommit_guard"])
-        assert {key: value for key, value in call.kwargs.items() if key != "precommit_guard"} == {
+        assert callable(call.kwargs["pretransaction_guard"])
+        assert {key: value for key, value in call.kwargs.items() if key not in {"precommit_guard", "pretransaction_guard"}} == {
             "cancel_pending": False,
             "expected_start_media": {
                 "status": campaign.get("status"),
