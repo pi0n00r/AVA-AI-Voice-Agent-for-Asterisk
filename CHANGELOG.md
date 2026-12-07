@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Selected upstream fixes
 
+- Setup applies the selected transport and AudioSocket port through the local YAML override when the base configuration contains literal values (upstream #956).
+
 - Setup preserves untouched .env lines and quotes edited values consistently for Compose and the engine, refusing unrepresentable values before writing (upstream #957).
 
 - Update targets peel annotated tags to their commits; completed or failed CLI updates remove their lock while holding it. Crashed updates retain their lock for reconciliation (upstream #951).
