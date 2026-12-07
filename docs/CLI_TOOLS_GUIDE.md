@@ -141,7 +141,7 @@ Generated snippets set `AI_AGENT`. `AI_PROVIDER` is emitted only when `--provide
 
 ## Prepare for 8.0
 
-Install 7.7.6.1 first. From the AVA repository root on its Docker host, run:
+This inherited major-upgrade facility is outside the v7.7.6.1 errata qualification. No AVA 8.x migration or readiness is claimed by this release. The historical command reference is:
 
 ```bash
 agent prepare-8

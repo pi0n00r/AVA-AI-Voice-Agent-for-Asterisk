@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "project": "Ava",
   "release": "7.7.6.1",
-  "sourceCommit": "c81dae80280e0e402fad84d90ff2e03fa39531ea",
-  "sourceTree": "b69891442a5cfdd4ffed40d2f680d8bb3aa5482e",
+  "sourceCommit": "c0862007919a299bf758ea32f7547339bf7f82cc",
+  "sourceTree": "77c8581c05c5d1c5ff3029f3c7239389e4b43c8a",
   "reconstructionBoundaryCommit": "ac59ca088cacd76d71291bf9bec6827c104f913f",
   "upstreamBaseCommit": "64df6909c865da3c067d4bc639b40241852339b5",
   "provenanceBridgeCommit": "4546da569ff13e07976a0cb34c1953a1b71a89dc",
@@ -25,7 +25,13 @@
     "stablePromotion": false
   },
   "sourceIdentityScope": "last code-bearing commit before release metadata",
-  "restoredFleetFixes": [
+  "reviewCorrectionCommits": [
+    "6cdcc07d00b75dd36e6ad5ac06f5605038256cce",
+    "c0862007919a299bf758ea32f7547339bf7f82cc"
+  ],
+  "status": "reduced_errata_source_verified",
+  "excludedUpstreamRelease": "7.7.7",
+  "withdrawnFleetFixes": [
     {
       "commit": "6ffb1218c532a62e385b23c419e6841ac9881fa1",
       "originalCommit": "6c7fb78f1164ee1c1f65b04868af456057ea6680"
@@ -55,11 +61,19 @@
       "originalCommit": "a9a6e5902de9579a197c9cd2765ae0d786fdc7bb"
     }
   ],
-  "reviewCorrectionCommits": [
-    "3cb74b17202fda470b3a5f0650066be2b543e2c3",
-    "57e6327cfc3b08329b39a48f050a297b59c5b1c5",
-    "c81dae80280e0e402fad84d90ff2e03fa39531ea"
+  "withdrawalCommit": "8b6a39940553e1f6ab2a1a1f0f418ce2bf313ebc",
+  "retainedErrata": [
+    "four-component release/recovery identities",
+    "maintained-fork recovery discovery",
+    "forward-only v7.7.6 errata storage preflight",
+    "preserve existing operator default recordings",
+    "consent-playback log redaction"
   ],
-  "status": "candidate_source_review_pending",
-  "excludedUpstreamRelease": "7.7.7"
+  "excludedScopes": [
+    "new outbound post-answer/caller lifecycle stack",
+    "remote-PBX signed media and probe lifecycle stack",
+    "dependent lease-admission/schema changes",
+    "upstream v7.7.7 imports",
+    "new 8.x readiness and features"
+  ]
 }

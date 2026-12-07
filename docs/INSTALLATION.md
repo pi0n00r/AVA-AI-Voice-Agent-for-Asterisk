@@ -63,12 +63,12 @@ For a historical upgrade to v7.7.3, use the
 For a historical upgrade to v7.7.4, use the
 [v7.7.4 installation guide](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/blob/v7.7.4/docs/INSTALLATION.md#upgrade-to-v774-existing-checkout).
 
-## Upgrade to v7.7.6 (Existing Checkout)
+## Upgrade to v7.7.6.1 (Existing Checkout)
 
 7.7.6 prepares a 7.x installation for the later 8.0 upgrade. It keeps the 7.x
 Compose layout, services, account format and data. It does not perform the 8.0
 migration. Review [migration notes](MIGRATION.md#v775-to-v776) and the
-[candidate validation status](baselines/golden/v7.7.6-validation-matrix.md).
+[candidate validation status](baselines/golden/v7.7.6.1-validation-matrix.md).
 
 The v7.7.6 tag and artifacts are not available until the maintainer publishes
 this candidate. The commands below require that publication. A maintainer-directed
@@ -104,7 +104,7 @@ reviewed maintenance-branch head. If the old page cannot discover that branch, u
    expected until it is published.
 
 For an ownership refusal, use [Update file ownership](UPGRADE_7_7_6.md#update-file-ownership).
-The standalone recovery help pins `AAVA_RECOVERY_REF=v7.7.6`; a missing tag is a
+The standalone recovery help pins `AAVA_RECOVERY_REF=v7.7.6.1`; a missing tag is a
 reason to stop and obtain the correct published instructions, not to substitute
 another release. Keep backups and the saved update job through verification.
 
