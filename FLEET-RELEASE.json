@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "project": "Ava",
-  "release": "7.7.5.7",
-  "sourceCommit": "f766cab5a9dec020007cc804d8c9739d6602bacd",
-  "sourceTree": "56bff7b463170f282b1ca3b31d90eebdc2d90c1f",
+  "release": "7.8.0",
+  "sourceCommit": "f15170c19caa4297141be0cd828c72d761596acb",
+  "sourceTree": "17565500d250eaae20d44a6b6416b5b1835f792a",
   "reconstructionBoundaryCommit": "7dcb5b1",
-  "upstreamBaseCommit": "62737b16d72a7f4bf374919b85eba8157079afa9",
+  "upstreamBaseCommit": "b5713907f578fb89f59111822e213022d487b23a",
   "provenanceBridgeCommit": "4546da569ff13e07976a0cb34c1953a1b71a89dc",
   "upstreamLicense": "MIT",
   "fleetAdditionsLicense": "AGPL-3.0-or-later",
@@ -21,5 +21,12 @@
     "reconstructedSnapshotExactUpstreamCommitKnown": false,
     "humanCallAcceptance": false,
     "messageDepositDeliveryAcceptance": false
-  }
+  },
+  "releaseStatus": "candidate",
+  "upstreamFollowupCommit": "ff855dc947471f560690ad49c9e697f26622991b",
+  "distributionRepositories": [
+    "https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk",
+    "https://github.com/pi0n00r/Ava"
+  ],
+  "sourceIdentityScope": "Reviewed code merge before this release-metadata commit; immutable image and package receipts bind their complete final build commit."
 }

@@ -2,7 +2,7 @@
 
 Every supported 7.x upgrade reaches AVA 8.0 in three steps:
 
-1. Update to **7.7.7**.
+1. Update to **7.8.0**.
 2. Run **Prepare for 8.0**, fix the items it flags, and choose how you will back up.
 3. Update to AVA 8.0 when it is published and ready for this server.
 
@@ -12,7 +12,7 @@ address local problems. No 8.0 tag or download is implied by this guide.
 
 ## Before you start
 
-1. Install 7.7.7 using the [upgrade guide](INSTALLATION.md#upgrade-to-v777-existing-checkout).
+1. Install the published maintained 7.8.0 using the [upgrade guide](INSTALLATION.md#upgrade-to-v780-existing-checkout).
    If you run 7.7.5 or older after Stable starts offering 8.0, choose
    **Updates → Advanced → `release/7.7`** first. A direct jump is unsupported.
 2. Sign in to the Admin UI with an enabled administrator account.

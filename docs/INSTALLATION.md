@@ -1,11 +1,11 @@
-# Asterisk AI Voice Agent - Installation and Upgrade Guide (v7.7)
+# Asterisk AI Voice Agent - Installation and Upgrade Guide (v7.8)
 
 This guide covers fresh installations and the maintained upgrade path to v7.8.0.
-Release-pinned commands require the v7.7.7 tag and artifacts to be published.
+Release-pinned commands require the v7.8.0 tag and artifacts to be published.
 Until then, stable operators should use the latest published release's guide.
 For an explicitly authorized pre-release upgrade, maintainers can substitute
-`--ref release/7.7` or `AAVA_RECOVERY_REF=release/7.7` only after that exact
-maintenance-branch revision has passed the required checks. This is development code, not a
+the exact candidate commit only after that revision has passed the required
+checks. This is development code, not a
 published release; never silently fall back from a missing release tag.
 For release-specific behavior changes, also read the
 [v7.7.7 migration notes](MIGRATION.md#v776-to-v777). Operators upgrading from
@@ -156,11 +156,15 @@ The standalone recovery help pins `AAVA_RECOVERY_REF=v7.7.6`; a missing tag is a
 reason to stop and obtain the correct published instructions, not to substitute
 another release. Keep backups and the saved update job through verification.
 
-## Upgrade to v7.7.5 (Existing Checkout)
-
-## Upgrade to v7.7.5.7 (Existing Checkout)
+## Upgrade to v7.8.0 (Existing Checkout)
 
 This section is for operators upgrading an existing repo checkout (not a fresh install).
+
+The maintained v7.8.0 candidate retains upstream v7.7.7 and the reviewed 7.7
+follow-ups. See its [validation matrix](baselines/golden/v7.8.0-validation-matrix.md)
+for source checks and the separate open publication, PBX and call acceptance gates.
+A successful source test run does not qualify a running telephony deployment.
+
 
 When upgrading from v7.7.4, stop new call admissions, drain active calls, and
 rebuild/recreate Engine and Admin UI together. Rebuild each installed Local AI
@@ -266,7 +270,7 @@ Preferred CLI path:
 
 ```bash
 git fetch origin --prune --tags
-agent update --ref v7.7.5.7 --include-ui --local-changes=retain
+agent update --ref v7.8.0 --include-ui --local-changes=retain
 ```
 
 Replace `retain` with your explicit `overwrite` or `abort` decision. In an interactive
@@ -297,7 +301,7 @@ Run the host recovery script from an SSH shell on the AAVA server. This path doe
 depend on the failing Admin UI planner container:
 
 ```bash
-AAVA_RECOVERY_REF=v7.7.5.7
+AAVA_RECOVERY_REF=v7.8.0
 AAVA_REPO=/path/to/AVA-AI-Voice-Agent-for-Asterisk
 AAVA_RECOVERY_STATUS=0
 AAVA_RECOVERY_SCRIPT="$(mktemp)" &&
@@ -333,7 +337,7 @@ terminal:
 For non-interactive recovery, pass the decision explicitly:
 
 ```bash
-AAVA_RECOVERY_REF=v7.7.5.7
+AAVA_RECOVERY_REF=v7.8.0
 AAVA_REPO=/path/to/AVA-AI-Voice-Agent-for-Asterisk
 AAVA_RECOVERY_STATUS=0
 AAVA_RECOVERY_SCRIPT="$(mktemp)" &&
@@ -348,7 +352,7 @@ Use `overwrite` only when the operator accepts that tracked local code changes w
 discarded:
 
 ```bash
-AAVA_RECOVERY_REF=v7.7.5.7
+AAVA_RECOVERY_REF=v7.8.0
 AAVA_REPO=/path/to/AVA-AI-Voice-Agent-for-Asterisk
 AAVA_RECOVERY_STATUS=0
 AAVA_RECOVERY_SCRIPT="$(mktemp)" &&
@@ -442,12 +446,12 @@ explicit policy. Never use `git reset --hard` as generic upgrade advice.
 
 Do not treat a second update run as proof that the containers were updated. If the first
 job reached **Fast-forwarding code** and then failed during Docker Compose, the checkout may
-already be at v7.7.5.7 while the old containers are still running. Save the failed
+already be at v7.8.0 while the old containers are still running. Save the failed
 job log and original pre-update backup. After fixing the reported Compose/build
 error, retry the same ref with the target CLI or fixed updater first:
 
 ```bash
-agent update --ref v7.7.5.7 --rebuild=auto --include-ui=true --local-changes=retain
+agent update --ref v7.8.0 --rebuild=auto --include-ui=true --local-changes=retain
 ```
 
 The updater replays saved actions from `.agent/updates/pending-docker.json`, even
@@ -818,7 +822,7 @@ older checkout, use the [legacy recovery procedure](CLI_TOOLS_GUIDE.md#standalon
 `install.sh --ui` is not present in those releases.
 
 ```bash
-git clone --branch v7.7.5.7 https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk.git
+git clone --branch v7.8.0 https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk.git
 cd AVA-AI-Voice-Agent-for-Asterisk
 ./preflight.sh
 # Review the complete findings before authorizing changes.
@@ -884,7 +888,7 @@ or SSH-forward port 3003 over the tunnel. Keep 3003 firewalled on all other inte
 **Command-line wizard** for terminal-based setup:
 
 ```bash
-git clone --branch v7.7.5.7 https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk.git
+git clone --branch v7.8.0 https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk.git
 cd AVA-AI-Voice-Agent-for-Asterisk
 
 ./install.sh
@@ -893,7 +897,7 @@ agent setup
 
 **Best for:** Headless servers, scripted deployments, CLI preference
 
-> Note: `agent quickstart` and `agent init` are still available for backward compatibility, but `agent setup` is the recommended CLI wizard for v7.7.5.7.
+> Note: `agent quickstart` and `agent init` are still available for backward compatibility, but `agent setup` is the recommended CLI wizard for v7.8.0.
 
 ---
 
@@ -902,7 +906,7 @@ agent setup
 **Traditional installer** with manual configuration:
 
 ```bash
-git clone --branch v7.7.5.7 https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk.git
+git clone --branch v7.8.0 https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk.git
 cd AVA-AI-Voice-Agent-for-Asterisk
 ./install.sh
 ```
@@ -1036,7 +1040,7 @@ The installation is handled by an interactive script that will guide you through
 First, clone the project repository to a directory on your server.
 
 ```bash
-git clone --branch v7.7.5.7 https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk.git
+git clone --branch v7.8.0 https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk.git
 cd AVA-AI-Voice-Agent-for-Asterisk
 ```
 
