@@ -1081,7 +1081,8 @@ class OutboundStore:
 
         Notes:
         - This avoids reliance on SQLite RETURNING to be compatible with older distros.
-        - Leases expire via leased_until_utc; expired leased leads are eligible again.
+        - Expired leases are eligible only without an attempt in their generation
+          and without an unfinished or newer attempt, as in Admin Start recovery.
         """
         if not self._enabled:
             return []
@@ -1138,7 +1139,18 @@ class OutboundStore:
                         WHERE campaign_id = ?
                           AND (
                             state = 'pending'
-                            OR (state = 'leased' AND leased_until_utc IS NOT NULL AND leased_until_utc < ?)
+                            OR (
+                                state = 'leased' AND leased_until_utc IS NOT NULL
+                                AND leased_until_utc <= ?
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM outbound_attempts a
+                                    WHERE a.lead_id=outbound_leads.id AND (
+                                        a.ended_at_utc IS NULL
+                                        OR a.lease_token=outbound_leads.lease_token
+                                        OR a.started_at_utc>=outbound_leads.updated_at_utc
+                                    )
+                                )
+                            )
                           )
                         ORDER BY created_at_utc ASC
                         LIMIT ?

@@ -657,9 +657,15 @@ async def test_superseded_undialed_attempt_closes_without_changing_successor(tmp
     campaign = await store.set_campaign_status(campaign["id"], "running")
     first = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
     first_attempt = await store.create_attempt(campaign["id"], first["id"], expected_lease_token=first["lease_token"])
+    # Model a persisted successor from an older worker. The corrected scheduler
+    # must no longer create this state by stealing an attempt-owned expired lease.
+    successor_at = datetime.fromisoformat(first["updated_at_utc"]) + timedelta(microseconds=1)
     with sqlite3.connect(db_path) as conn:
-        conn.execute("UPDATE outbound_leads SET leased_until_utc=? WHERE id=?", ("2000-01-01T00:00:00+00:00", first["id"]))
-    second = (await store.lease_pending_leads(campaign["id"], limit=1))[0]
+        conn.execute(
+            "UPDATE outbound_leads SET lease_token=?, leased_until_utc=?, updated_at_utc=? WHERE id=?",
+            ("legacy-successor-generation", (successor_at + timedelta(seconds=60)).isoformat(), successor_at.isoformat(), first["id"]),
+        )
+    second = (await store.list_leads(campaign["id"]))["leads"][0]
     second_attempt = await store.create_attempt(campaign["id"], second["id"], expected_lease_token=second["lease_token"])
     if successor_dialing:
         assert await store.mark_lead_dialing(second["id"], attempt_id=second_attempt, expected_lease_token=second["lease_token"])

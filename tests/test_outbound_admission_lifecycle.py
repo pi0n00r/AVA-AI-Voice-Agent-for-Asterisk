@@ -167,6 +167,52 @@ async def test_admin_start_recovers_only_eligible_pre_attempt_lease(store, clock
         assert (await store.list_leads(cid))["leads"][0] == before
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "no_attempt", "unfinished_same_lease", "unfinished_older_lease",
+    "finished_same_lease", "finished_newer_attempt", "finished_older_lease",
+])
+async def test_running_scheduler_after_restart_preserves_attempt_owned_expired_leases(store, clock, case):
+    campaign = await store.create_campaign({"name": "Synthetic running recovery", "voicemail_drop_enabled": False})
+    cid = campaign["id"]
+    await store.import_leads_csv(cid, b"phone_number\n1001\n")
+    await store.set_campaign_status(cid, "running")
+    lead, = await store.lease_pending_leads(cid, limit=1, lease_seconds=60)
+    if case != "no_attempt":
+        attempt = await store.create_attempt(cid, lead["id"], expected_lease_token=lead["lease_token"])
+        assert attempt
+        if case.startswith("finished_"):
+            await store.finish_attempt(attempt, outcome="error")
+        if case in {"unfinished_older_lease", "finished_older_lease"}:
+            # A retained historical attempt can belong to an earlier generation.
+            clock.current += timedelta(seconds=2)
+            await store.recycle_lead(lead["id"])
+            lead, = await store.lease_pending_leads(cid, limit=1, lease_seconds=60)
+        elif case == "finished_newer_attempt":
+            # Legacy data can lack a matching token while its timestamp still
+            # proves this is not an abandoned pre-attempt lease.
+            with sqlite3.connect(store._db_path) as db:
+                db.execute("UPDATE outbound_attempts SET lease_token=? WHERE id=?", ("legacy-other-generation", attempt))
+    clock.current += timedelta(seconds=120)
+    before_lead = (await store.list_leads(cid))["leads"][0]
+    before_attempts = (await store.list_attempts(cid))["attempts"]
+    await store.import_leads_csv(cid, b"phone_number\n1002\n")
+    # A new store models a restarted worker with no surviving in-memory owners.
+    restarted = OutboundStore(db_path=store._db_path)
+    assert (await restarted.get_campaign(cid))["status"] == "running"
+    leased = await restarted.lease_pending_leads(cid, limit=2, lease_seconds=60)
+    recovered = next((row for row in leased if row["id"] == lead["id"]), None)
+    assert any(row["phone_number"] == "1002" for row in leased)
+    if case in {"no_attempt", "finished_older_lease"}:
+        assert recovered and recovered["lease_token"] != lead["lease_token"]
+    else:
+        assert recovered is None
+        current = next(row for row in (await restarted.list_leads(cid))["leads"] if row["id"] == lead["id"])
+        assert current == before_lead
+    assert (await restarted.list_attempts(cid))["attempts"] == before_attempts
+
+
 def test_concurrent_legacy_database_initialization_serializes_migrations(tmp_path, monkeypatch):
     monkeypatch.setenv("CALL_HISTORY_ENABLED", "true")
     path = str(tmp_path / "legacy.db")
