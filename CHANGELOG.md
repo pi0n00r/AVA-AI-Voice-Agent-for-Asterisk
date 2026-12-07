@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Selected upstream fixes
 
+- Updates preview handles a storage result with no warnings; the CLI emits an explicit empty warnings array (upstream #941).
+
 - Update the development-only cross-spawn dependency to 7.1.2; the lockfile installs successfully and literal child-process arguments survive unchanged (upstream #954).
 
 - Setup applies the selected transport and AudioSocket port through the local YAML override when the base configuration contains literal values (upstream #956).
