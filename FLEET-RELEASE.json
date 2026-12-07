@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "project": "Ava",
   "release": "7.8.0",
-  "sourceCommit": "f15170c19caa4297141be0cd828c72d761596acb",
-  "sourceTree": "17565500d250eaae20d44a6b6416b5b1835f792a",
+  "sourceCommit": "8237a48838abd7e897035cf893719a775b94a524",
+  "sourceTree": "b565c0008f016713346749073fc10971c7ad184b",
   "reconstructionBoundaryCommit": "7dcb5b1",
   "upstreamBaseCommit": "b5713907f578fb89f59111822e213022d487b23a",
   "provenanceBridgeCommit": "4546da569ff13e07976a0cb34c1953a1b71a89dc",
@@ -28,5 +28,5 @@
     "https://github.com/pi0n00r/AVA-AI-Voice-Agent-for-Asterisk",
     "https://github.com/pi0n00r/Ava"
   ],
-  "sourceIdentityScope": "Reviewed code merge before this release-metadata commit; immutable image and package receipts bind their complete final build commit."
+  "sourceIdentityScope": "Corrected code through scheduler lease recovery before this metadata commit; immutable image and package receipts bind their complete final build commit."
 }
