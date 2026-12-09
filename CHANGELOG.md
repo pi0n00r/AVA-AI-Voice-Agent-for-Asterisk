@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.7] - 2026-12-07
+
+Maintained-fork release of eight selected upstream fixes on reduced v7.7.6.1.
+The withdrawn outbound stack remains absent. No new 8.x preparation or features
+are included; this is separate from upstream's complete v7.7.7 release.
+
+### Selected upstream fixes
+
+- Clarify storage refusals: fetch the probe from the verified maintained target when absent, and remediate the actual filesystem without relocating a live containerd store. Preserve the existing forward-only errata exception (selected from upstream #950).
+
+- Use the upstream corrected Deepgram Think default for new provider configurations while preserving explicit saved model selections (upstream #953).
+
+- Call-history search matches decoded spoken text across languages and quoted phrases without matching stored JSON field names; existing rows need no migration (upstream #958).
+
+- Updates preview handles a storage result with no warnings; the CLI emits an explicit empty warnings array (upstream #941).
+
+- Update the development-only cross-spawn dependency to 7.1.2; the lockfile installs successfully and literal child-process arguments survive unchanged (upstream #954).
+
+- Setup applies the selected transport and AudioSocket port through the local YAML override when the base configuration contains literal values (upstream #956).
+
+- Setup preserves untouched .env lines and quotes edited values consistently for Compose and the engine, refusing unrepresentable values before writing (upstream #957).
+
+- Update targets peel annotated tags to their commits; completed or failed CLI updates remove their lock while holding it. Crashed updates retain their lock for reconciliation (upstream #951).
+
 ## [7.7.6.1] - 2026-12-07
 
 Small maintained-fork errata release on exact fleet v7.7.6
