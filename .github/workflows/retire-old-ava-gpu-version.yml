@@ -1,0 +1,94 @@
+name: Retire superseded Ava GPU image
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Delete the exact reviewed image after a matching dry run
+        type: boolean
+        required: true
+        default: false
+      selection_sha256:
+        description: Exact selection digest from dry run
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: retire-old-ava-gpu-version
+  cancel-in-progress: false
+
+jobs:
+  retire:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      APPLY: ${{ inputs.apply }}
+      EXPECTED_SELECTION: ${{ inputs.selection_sha256 }}
+    steps:
+      - name: Verify and optionally delete the exact old image
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+
+          package = "ava-local-ai-gpu"
+          retired_digest = "sha256:f2b67815b48271bca85da2e271177cddff014d5b79cc56783ea9809eb40a5bef"
+          retired_tags = ["sha-49df157b6fd6645cd46e05166145526befbd3f0f"]
+          live_digest = "sha256:1a58bccdea8e2b1a9f52cadd4a173c0cbac10718e4404053371e531092020d0f"
+          base = "https://api.github.com/users/pi0n00r/packages/container/" + urllib.parse.quote(package)
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def request(url, method="GET"):
+              with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method=method), timeout=30) as response:
+                  data = response.read()
+                  return json.loads(data) if data else None
+
+          def versions():
+              result = []
+              for page in range(1, 21):
+                  items = request(f"{base}/versions?per_page=100&page={page}")
+                  result.extend(items)
+                  if len(items) < 100:
+                      return result
+              raise RuntimeError("Unexpected package pagination")
+
+          rows = versions()
+          live = [v for v in rows if v.get("name") == live_digest]
+          if len(live) != 1 or not {"latest", "v7.8.5"}.issubset(set(live[0].get("metadata", {}).get("container", {}).get("tags", []))):
+              raise SystemExit("Current live GPU package identity changed")
+          old = [v for v in rows if v.get("name") == retired_digest]
+          if len(old) != 1:
+              raise SystemExit("Old GPU package identity missing or ambiguous")
+          tags = sorted(old[0].get("metadata", {}).get("container", {}).get("tags", []))
+          if tags != retired_tags:
+              raise SystemExit("Old GPU package tags changed")
+          selection = {"package": package, "id": old[0]["id"], "digest": retired_digest, "tags": tags}
+          digest = hashlib.sha256(json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+          print("SELECTION", json.dumps(selection, sort_keys=True))
+          print("SELECTION_SHA256", digest)
+          if os.environ["APPLY"].lower() != "true":
+              print("DRY_RUN_ONLY")
+              raise SystemExit(0)
+          if digest != os.environ["EXPECTED_SELECTION"]:
+              raise SystemExit("Selection changed after dry run")
+          request(f"{base}/versions/{old[0]['id']}", "DELETE")
+          remaining = versions()
+          if any(v.get("name") == retired_digest for v in remaining):
+              raise SystemExit("Old GPU version still present after deletion")
+          if not any(v.get("name") == live_digest for v in remaining):
+              raise SystemExit("Current GPU version missing after deletion")
+          print("READBACK_OK", old[0]["id"])
+          PY
