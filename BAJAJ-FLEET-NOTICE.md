@@ -40,3 +40,8 @@ Production installation is built from a versioned fork source release. The
 `deploy/deploy-ava-http-advertisement.py` transaction exists for the currently
 reviewed one-file transition and recovery only; it is not a permanent patch
 replay mechanism or a substitute for the maintained source release.
+
+For maintained Ava releases after this repository's v7.7.6.1 history, use
+[the independent source repository](https://github.com/pi0n00r/Ava). See the
+[AudioSocket G.722 erratum](docs/errata/2026-12-08-audiosocket-g722.md) for
+affected wideband configurations through v7.8.1.
